@@ -21,3 +21,6 @@ coverage_lab/
 *.zip
 *.tar.gz
 *.log
+
+# course handouts and write-ups kept locally, not published
+*.pdf
