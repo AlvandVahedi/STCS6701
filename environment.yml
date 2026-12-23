@@ -1,0 +1,19 @@
+name: conformer-selection
+channels:
+  - conda-forge
+  - pytorch
+dependencies:
+  - python=3.10
+  - pip
+  - numpy
+  - pandas
+  - scikit-learn
+  - rdkit
+  - pytorch
+  - xgboost
+  - joblib
+  - tqdm
+  - pytest
+  # AIMNet2 energy/force features are optional and come from the upstream project:
+  #   pip install git+https://github.com/isayevlab/aimnet2
+  # AceFF features are read through torchmd-net; see .env.example.

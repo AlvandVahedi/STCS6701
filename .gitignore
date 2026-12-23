@@ -1,0 +1,23 @@
+.env
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+
+# data, pools, caches and fitted artifacts are never versioned
+data/
+workdir/
+outputs/
+checkpoints/
+coverage_lab/
+*.pkl
+*.pickle
+*.npy
+*.npz
+*.pt
+*.pth
+*.ckpt
+*.joblib
+*.zip
+*.tar.gz
+*.log
