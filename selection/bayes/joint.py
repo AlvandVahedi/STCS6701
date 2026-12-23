@@ -57,13 +57,35 @@ class MoleculePosterior:
 
 def infer_molecule(K: torch.Tensor, obs: torch.Tensor, *, mu: float, r: float, a0: float = 1.0,
                    n_observed: float | None = None, outer: int = 8, tol: float = 1e-4,
+                   count_n_eff: float | None = None, count_prior_strength: float | None = None,
                    **cavi_kwargs) -> MoleculePosterior:
     """Alternate the field and count blocks until ``E[1/Lambda]`` stops moving.
 
     ``obs`` is the coverage label (training) or the frozen classifier's score (test). ``mu`` comes
     from the fitted count model, ``r`` is its dispersion, and ``a0`` is the field prior's shape.
+
+    ``count_prior_strength`` is ``m0 = N_eff a0``, how many pseudo-observations of ``Lambda`` the
+    field prior contributes to ``q(eps)``, and it is the parameterisation to prefer. Written exactly
+    as specified the model has ``m0 = N a0``, which **grows with the pool**: a 10x oversampled pool
+    pulls ``Lambda`` ten times harder, so a bigger pool constrains the count more tightly instead of
+    informing the field better, and ``q(eps)`` simply reproduces ``mu``. That is backwards, and it is
+    what made the count interval cover 0% on a real 10x pool at the same ``a0`` that calibrated well
+    on a 120-candidate simulation. Setting ``m0`` absolutely makes the calibration transfer across
+    pool sizes, which matters here because the pools range from a few hundred to a few thousand.
+
+    ``count_n_eff`` is the same knob in the older form, an absolute candidate count
+    (``m0 = count_n_eff * a0``); pass at most one. Either way this changes only the count block --
+    the field still sees the full pool.
     """
+    if count_n_eff is not None and count_prior_strength is not None:
+        raise ValueError('pass count_prior_strength or count_n_eff, not both')
     N = int(K.shape[0])
+    if count_prior_strength is not None:
+        n_count = float(count_prior_strength) / max(a0, 1e-12)
+    elif count_n_eff is not None:
+        n_count = float(count_n_eff)
+    else:
+        n_count = float(N)
     # start from the count prior alone: eps ~ Gamma(r, r), so Lambda is centred on mu
     e_inv_Lambda = (r / (r - 1.0) if r > 1.0 else 1.0) / mu
     e_count = float(n_observed) if n_observed is not None else mu
@@ -74,11 +96,12 @@ def infer_molecule(K: torch.Tensor, obs: torch.Tensor, *, mu: float, r: float, a
     for it in range(1, outer + 1):
         field = cavi_field(K, obs, a0=a0, e_inv_Lambda=e_inv_Lambda, n_candidates=N,
                            init=None if field is None else field.mean, **cavi_kwargs)
-        gig = eps_posterior(mu=mu, r=r, field_mass=field.total_mass, n_candidates=N, a0=a0,
-                            n_observed=n_observed, e_count=None if n_observed is not None else e_count)
+        # an unobserved count marginalises out of q(eps) entirely; see count.eps_posterior
+        gig = eps_posterior(mu=mu, r=r, field_mass=field.total_mass, n_candidates=n_count, a0=a0,
+                            n_observed=n_observed)
         new_inv = gig.mean_inverse() / mu
-        if not np.isfinite(new_inv):
-            new_inv = e_inv_Lambda
+        if not np.isfinite(new_inv) or new_inv < 0:
+            new_inv = e_inv_Lambda                      # keep the prior rate proper and nonnegative
         if n_observed is None:
             e_count = expected_count(gig, mu)
         shift = abs(new_inv - e_inv_Lambda) / max(abs(e_inv_Lambda), 1e-12)

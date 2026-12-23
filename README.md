@@ -77,13 +77,63 @@ Mean-field VI with `q(beta, r) prod_m q(eps_m) prod_j q(lambda_mj) prod_ij q(w_m
 |---|---|---|
 | allocations `w` | multinomial in `j` with weights proportional to `kappa_ij exp(E[log lambda_j])`, truncated away from zero when `y_i = 1` | `selection/bayes/field.py` |
 | field `lambda_j` | `Gamma(a0 + sum_i E[w_ij], a0 N E[1/Lambda] + sum_i kappa_ij)` | `selection/bayes/field.py` |
-| count scale `eps_m` | generalised inverse Gaussian, `GIG(r + n - N a0, 2(r + mu), 2 a0 N sum_j E[lambda_j] / mu)` | `selection/bayes/gig.py` |
+| count scale `eps_m` | generalised inverse Gaussian, `GIG(r + n - m0, 2(r + mu), 2 m0 sum_j E[lambda_j] / mu)` | `selection/bayes/gig.py` |
 | regression `beta, r` | not conjugate; gradient ascent on the exact negative binomial marginal likelihood | `selection/bayes/count.py` |
+| `a0`, `m0` | held-out predictive likelihood of the labels, then held-out coverage of the interval for `n` | `selection/bayes/calibrate.py` |
 
 The Gamma–Poisson pairing is conditionally conjugate, so the within-molecule updates are closed
 form. One wrinkle worth naming: because the field prior puts `Lambda` in its *rate*, the complete
 conditional for `eps` picks up both an `eps` and a `1/eps` term, so it leaves the Gamma family for
 the GIG — still closed form, in Bessel-K ratios.
+
+`m0` is the number of pseudo-observations of `Lambda` the field prior contributes to `q(eps)`.
+Written exactly as specified the model has `m0 = N a0`; the section below is about why that is
+wrong and what replaces it.
+
+## Three things the count block got wrong
+
+The field half of this model worked more or less immediately. The count half did not, and fixing it
+turned up one implementation bug, one numerical one, and one mistake in the model as specified.
+All three were found by measurement rather than by rereading the derivation, and the tests that
+pin them down are the ones worth looking at first.
+
+**1. `n` is a leaf, so an unobserved count marginalises away entirely.** The field prior depends on
+`Lambda = mu eps`, not on `n`, and nothing else is downstream of `n`. So on a test molecule the
+whole Poisson factor integrates to 1, removing the `eps**n` term *and* the `e**(-mu eps)` rate term
+with it: `q(eps) = GIG(r - m0, 2r, ...)`, not `GIG(r + E[n] - m0, 2(r + mu), ...)`. Substituting
+`E_q[n]` for `n` is not a mean-field update of a latent variable, it is the model's own prediction
+re-entered as data, and iterating `E_q[n] = mu E_q[eps]` makes that a feedback loop.
+
+**2. The GIG moments cancelled themselves away.** `E[1/x] = sqrt(a/b) K_{p+1}/K_p - 2p/b` is
+algebraically correct and numerically useless at the order a real pool produces — `p = r + n - m0`
+runs to thousands, where the two terms are huge and nearly equal, so the result is noise and can
+come out negative. The equivalent `E[1/x] = sqrt(a/b) K_{p-1}/K_p` never subtracts. `kve` also
+overflows to `inf` at high order, where `inf - inf` gave a silent nan in `E[log x]`. Both are now
+checked against quadrature at `p = 13012`.
+
+**3. The prior strength grows with the pool, which is backwards.** This is the real mistake. With
+`m0 = N a0`, a 10× oversampled pool pulls `Lambda` ten times harder, so `q(eps)` ends up doing
+nothing but repeating `mu`. A bigger pool should inform the field better, not constrain the count
+more tightly — and the direction of the effect is the proof:
+
+| | N = 120 | N = 480 |
+|---|---|---|
+| 90% interval coverage at `m0 = N a0` | 0.475 | **0.417** |
+| 90% interval coverage at `m0 = 2` | 0.858 | 0.933 |
+
+Coverage *falls* as the pool grows under the model's own parameterisation, and one absolute `m0`
+works at both sizes. On the real 10× pool, where `N` runs from 549 to 3823, `m0 = N a0` drove
+interval coverage to **0.000** and left the inferred count *anti*-correlated with the truth
+(Spearman −0.93).
+
+**What this means for tuning `a0`.** Held-out label likelihood is the right criterion for `a0` and
+it is implemented here, but on its own it cannot fix the count: over the useful range the curve is
+nearly flat — two orders of magnitude in `a0` move it by a few hundredths of a nat — while interval
+coverage swings forty points. While `m0` was tied to `N a0` the two criteria genuinely disagreed, by
+several paired standard errors. Freeing `m0` dissolves the conflict rather than trading it off:
+each knob is then identified by the criterion that can see it, and on simulated cohorts the label
+likelihood's own choice of `a0 = 1` calibrates fine. `calibrate_prior` does both stages, and neither
+sees the test set.
 
 **Richardson–Lucy is the MAP limit.** At `a0 = 0` with no count level and the arithmetic rather than
 geometric mean in the allocation weights, the field update *is* the multiplicative RL step, with
@@ -107,12 +157,13 @@ has not pinned down.
 selection/
   bayes/                     the hierarchical model
     gig.py                   GIG moments, the count scale's complete conditional
-    field.py                 CAVI for q(lambda) q(w), with the ELBO
+    field.py                 CAVI for q(lambda) q(w), with the ELBO and held-out row masking
     count.py                 negative binomial regression, q(eps), the count posterior
+    calibrate.py             a0 by held-out label likelihood, m0 by held-out count coverage
     joint.py                 alternating field/count inference, and the decision rule
     generative.py            draws from the generative process, for known ground truth
     synthetic_study.py       recovery, signal-degradation, calibration and misspecification arms
-    tests/                   45 tests
+    tests/                   70 tests
   reference_field.py         the point-estimate field and greedy selector (the MAP limit)
   select_reference_field.py  RefSelect: the tunable selector, mu grid
   select_exact_coverage_pool.py, coverage_select.py, posthoc_precision.py
@@ -126,6 +177,9 @@ selection/
   tests/                     30 tests for the point-estimate core
 evaluate_confs.py            the benchmark evaluator: recall, precision and their AMR at 0.75 A
 scripts/                     end-to-end drivers for the point-estimate results
+experiments/
+  dmtl_shard_eval.py         the real-pool experiment: 2n from 10n against the generator's own 2n
+studies/                     committed runs of both
 ```
 
 ## Data
@@ -166,6 +220,70 @@ is the comparison the posterior has to match while removing the oracle count.
 The returned *count* is matched across methods, but the selectors draw a much larger candidate pool
 first, so this is not an equal-compute comparison.
 
+## On a real 10x DMT-L pool
+
+The table above is the published point-estimate pipeline on GEOM-DRUGS test. The question this
+repository is actually for is narrower and harder: on one held-out shard of a fresh pool, does
+*choosing* `2n` out of `10n` beat the generator *returning* its own `2n`?
+
+`experiments/dmtl_shard_eval.py` answers it on shard 59 of a DMT-L pool over GEOM-DRUGS training
+molecules with at least 10 rotatable bonds — 65 molecules with 56 to 385 reference conformers, pools
+of 549 to 3823 candidates (10n generated, less a 0.6% validity and stereo filter). Everything fitted
+comes from shards 57 and 58: the coverage kernel (12.8M witness pairs, support 1.98 Å), the
+reference-likelihood classifier (286,180 candidates over 135 molecules, molecule-grouped 5-fold
+AUC 0.853, average precision 0.791), the count model, and both calibration stages. No molecular
+graph is shared with the test shard.
+
+| arm (B = 2n) | COV-R ↑ | AMR-R ↓ | COV-P ↑ | AMR-P ↓ | paired COV-R gain |
+|---|---|---|---|---|---|
+| **DMT-L's own 2n** | 67.07 / 73.03 | 0.654 / 0.611 | 41.61 / 38.65 | 1.011 / 0.959 | — |
+| uniform random from the pool | 68.06 / 72.47 | 0.648 / 0.613 | 41.65 / 38.81 | 1.010 / 0.933 | +0.99 |
+| k-medoids | 72.58 / 76.79 | 0.602 / 0.560 | 41.82 / 38.65 | 1.005 / 0.940 | +5.51 ± 0.60 |
+| **CovSelect** | **74.84 / 79.43** | **0.594 / 0.565** | 31.80 / 27.73 | 1.120 / 1.093 | **+7.77 ± 0.72** |
+| posterior, mean field | 69.84 / 75.40 | 0.634 / 0.610 | 26.31 / 21.08 | 1.217 / 1.212 | +2.77 ± 1.22 |
+| posterior, precision-weighted | 46.48 / 48.48 | 0.816 / 0.782 | **61.00 / 61.36** | **0.830 / 0.663** | −20.59 ± 1.82 |
+| posterior, *inferred* budget | 68.37 / 79.52 | 0.636 / 0.598 | 27.24 / 21.68 | 1.207 / 1.165 | +1.30 ± 1.56 |
+| pool ceiling (all 10n) | 87.06 / 95.18 | 0.427 / 0.377 | 41.59 / 39.36 | 1.008 / 0.941 | +19.99 |
+
+Mean / median across molecules; gains are paired per-molecule differences against DMT-L's own 2n,
+± one standard error.
+
+**Selection is worth about 8 points of coverage recall.** CovSelect gains 7.77 points of mean
+COV-R over the generator's own 2n, winning on 62 of 65 molecules and losing on none, at the same
+budget, from the same frozen samples, against the same references. Drawing `2n` uniformly from the
+same pool gains 0.99 points, inside the noise — so this is selection, not a better pool. The
+precision-weighted arm is the mirror image, +19.39 ± 1.27 points of COV-P on 64 of 65 molecules,
+paid for in recall.
+
+Two results here are not flattering and are the more interesting ones.
+
+**The posterior field loses to plain coverage greedy** (69.84 against 74.84). The Bayesian machinery
+is not yet buying anything over CovSelect on recall. The most likely reason is the classifier: at
+AUC 0.853 the per-candidate score is informative but far from the near-noiseless regime, and the
+synthetic arm below says the posterior only overtakes a point estimate once the score is *bad*,
+while CovSelect ignores the score entirely and optimises the thing being measured.
+
+**The inferred budget roughly matches the baseline rather than beating it** — +1.30 ± 1.56 points,
+which is not significant — while returning 88% as many conformers. Its median COV-R of 79.52 is the
+best of any arm, so it does well on typical molecules and poorly on the hard tail. That is the
+honest cost of replacing the oracle count, and it is bounded by how well `n` can be inferred at all.
+
+**The count, with `n` never supplied.** After the fix in the section above: 90% interval coverage
+0.877 against nominal 0.90, median inferred 194 against a true 212, median relative error 0.347, and
+rank correlation with the truth of +0.33 — against −0.93 and 0.000 coverage before it. So the
+interval is now honest and the point estimate is weak, and the reason is visible in the inputs
+rather than the inference: on these rot ≥ 10 molecules the graph descriptors carry almost no signal
+about the reference count (`corr(n_heavy, n_ref) = -0.12`), so `mu` sits near the training median for
+every molecule and the field has to supply the rest. Better covariates, not better inference, is
+what this needs.
+
+As a check on the measurement itself, the DMT-L 2n arm here reproduces the pool's own independently
+computed `cov_r_2r_0.75` to a mean absolute difference of 0.0018 and a correlation of 0.9997 across
+the 65 molecules, which validates the RMSD and scoring path end to end.
+
+The pool, its reference sets and the cached features are external to this repository and are not
+distributed with it.
+
 ## Install and run
 
 ```bash
@@ -178,13 +296,23 @@ The model and both test suites run on CPU:
 
 ```bash
 cd selection
-python -m pytest tests bayes/tests -q          # 75 tests
+python -m pytest tests bayes/tests -q          # 100 tests
 python -m bayes.synthetic_study --out ../studies/synthetic_study_seed0.json
 ```
 
 The selector CLIs require a CUDA GPU (`gpu_rmsd.py` and the selection drivers allocate on `cuda`).
 `PROJECT_ROOT` is this directory and `COVERAGE_LAB` holds the candidate pools and their cached RMSD
 matrices; the point-estimate results are reproduced by the drivers in `scripts/`.
+
+The real-pool experiment needs a GPU and an external pool, and caches its RMSD matrices so repeat
+runs are cheap. `--mem-frac` caps its share of the device, since it is meant to be runnable beside
+other work:
+
+```bash
+python experiments/dmtl_shard_eval.py --shard 59 --train-shards 57 58 --max-refs 400 \
+    --cache /path/to/select/rot10/test --pool /path/to/geomtrain_rot10 \
+    --out studies/dmtl_shard59_eval.json
+```
 
 ## Evaluation plan
 
@@ -194,8 +322,8 @@ with pool size, frequentist coverage of the 90% credible interval for `n_m` near
 posterior beating Richardson–Lucy as the per-candidate signal degrades. A misspecification arm, with
 references drawn through an intensity the inference kernel cannot represent, measures how it fails.
 All four are in `synthetic_study.py`. A committed run is in
-[`studies/synthetic_study_seed0.json`](studies/synthetic_study_seed0.json) (44 s, 12 molecules per
-cell, 120 for the calibration arm — small, so read it as a first measurement rather than a result):
+[`studies/synthetic_study_seed0.json`](studies/synthetic_study_seed0.json) (102 s, 12 molecules per
+cell, 120 for the calibration arm — small, so read it as a measurement rather than a result):
 
 *Field recovery improves with pool size*, as it should — coverage RMSE 0.0954 → 0.0832 → 0.0814 for
 pools of 60 → 120 → 240 candidates.
@@ -214,22 +342,29 @@ true field.
 The crossover is the point of the exercise, and the first row is the honest cost: against a noiseless
 score Richardson–Lucy is near-exact and the prior only gets in the way.
 
-*The count is the weak spot.* With the count never shown to the selector, the negative binomial
-regression's own 90% interval covers 83% of held-out molecules, but the **posterior interval covers
-only 38%**, and the inferred count is biased low (median 19.2 against a true 27.0, median absolute
-error 9.4). That is the risk named below, measured: the field contributes `N` Gamma factors to
-`Lambda` against the count's single Poisson one, so for `N >> n` the field dominates and drags the
-budget down with it. Fixing it is the next piece of work, not a detail.
+*The calibration arm is what caught the count defect, and now measures the repair.* With the count
+never shown to the selector, and `a0` and `m0` both set on the fitting half:
+
+| | 90% interval coverage | median inferred `n` (true 27.0) |
+|---|---|---|
+| `m0 = N a0`, the model as specified | 0.383 | 19.2 |
+| `m0` calibrated (here 2.0) | **0.833** | **28.7** |
+| the count regression's own interval | 0.833 | — |
+
+The bias is gone and the interval is close to nominal. Per-molecule accuracy is not improved —
+median relative error stays near 0.40 — because the covariates, not the inference, are what limit
+it. Note the label likelihood picks `a0 = 1` here and that now calibrates fine, where before it had
+to be overruled.
 
 *Misspecification degrades rather than explodes.* Drawing labels through a kernel half as wide as the
 one inference assumes raises coverage RMSE to 0.142 and total-mass error to 0.63.
 
-**Real data.** On the 999-molecule test set with molecule-disjoint training: held-out predictive log
-likelihood of the labels, used to set `a0` and the kernel bandwidth; calibration of the posterior for
-`n_m` against the recorded count, by rotatable-bond group; end-to-end recall and precision at
-`B = 2 n_hat` with the *inferred* count, against the same selector given the oracle count; and an
-ablation changing only the inference. Stress tests: the reduced-budget grid at 1× and 0.5×, the
-out-of-distribution sets, and the CREST molecules.
+**Real data.** The section above is the first pass of this, on one held-out shard: held-out
+predictive likelihood of the labels setting `a0`, calibration of the posterior for `n_m` against the
+recorded count, and end-to-end recall and precision at both `B = 2n` and `B = 2 n_hat`. Still to do
+on the 999-molecule GEOM-DRUGS test set: calibration broken out by rotatable-bond group, an ablation
+changing only the inference, the reduced-budget grid at 1× and 0.5×, the out-of-distribution sets,
+and the CREST molecules.
 
 **Model criticism.** A posterior predictive check with the number of distinct reference states a
 returned ensemble covers as the discrepancy statistic. This has teeth: a model can pass every
@@ -241,20 +376,31 @@ wrong on the spread — would be fatal here, since the budget depends on the tai
 Complete: the candidate pools, the frozen classifier, the calibrated kernel, the point-estimate field
 and greedy selector, and the evaluation harness behind the table above.
 
-Implemented here: the generative process, the field CAVI with its ELBO, the GIG count scale, the
-negative binomial count regression, alternating joint inference, the posterior-budget and
-risk-sensitive decision rules, and the four-arm synthetic study — with 45 tests covering the
-conjugate updates, the Richardson–Lucy limit, moment identities against quadrature, and parameter
-recovery.
+Implemented here: the generative process, the field CAVI with its ELBO and held-out row masking, the
+GIG count scale, the negative binomial count regression, the two-stage prior calibration, alternating
+joint inference, the posterior-budget and risk-sensitive decision rules, the four-arm synthetic
+study, and the real-pool experiment — with 100 tests covering the conjugate updates, the
+Richardson–Lucy limit, moment identities against quadrature at the orders a real pool reaches,
+parameter recovery, and the direction of the pool-size defect.
 
-Remaining: recalibrating the count block, which the synthetic study above shows is biased low and
-badly under-covering — the `-N a0` exponent in `q(eps)` is the term to attack, and `a0` should be set
-by held-out predictive likelihood rather than fixed at 1; SVI over the full training set for
-`beta, r`; fitting on the real pools and measuring the cost of replacing the oracle `n` with `n_hat`;
-deriving the redundancy correction from the posterior rather than calibrating it by hand; and the
-posterior predictive check. The main risk was always a count accurate on average but miscalibrated in
-the tail, where the budget decision is most sensitive. It is currently miscalibrated and not accurate
-on average either, so it is the open problem, not a solved one.
+Fixed since the first draft, all three found by measurement: the latent-count feedback loop, the
+cancelling GIG moment, and the pool-size-dependent prior strength. On the real pool that moved the
+count from 0.000 interval coverage and a −0.93 rank correlation to 0.877 and +0.33.
+
+Remaining, in the order they matter:
+
+- **Better count covariates.** The interval is calibrated but the point estimate is near-constant,
+  because rotatable bonds and atom counts barely predict `n` on flexible molecules. This now limits
+  the inferred-budget arm more than anything in the inference does.
+- **Why the posterior field loses to coverage greedy.** A selector that ignores the classifier beats
+  one that uses it, at the same budget. Either the score is too weak to help at AUC 0.85, or the
+  field is spending mass where the hard threshold does not reward it; the synthetic signal arm
+  suggests the first, and an arm sweeping classifier quality on the real pool would settle it.
+- SVI over the full training set for `beta, r`, which is still per-molecule gradient ascent.
+- The posterior predictive check, with the number of distinct reference states a returned ensemble
+  covers as the discrepancy statistic — the one test that would catch a model right on average and
+  wrong on the spread, which is the failure mode the budget is most exposed to.
+- Deriving the redundancy correction from the posterior rather than calibrating it by hand.
 
 ## Provenance
 

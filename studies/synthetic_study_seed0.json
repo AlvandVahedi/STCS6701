@@ -29,21 +29,21 @@
   ],
   "field_recovery": {
     "60": {
-      "coverage_rmse_mean": 0.09541668168768323,
-      "coverage_rmse_median": 0.09970071147018492,
-      "total_mass_rel_err_median": 0.3294716219442879,
+      "coverage_rmse_mean": 0.09541668168768319,
+      "coverage_rmse_median": 0.09970071147018493,
+      "total_mass_rel_err_median": 0.3294716219442876,
       "molecules": 12
     },
     "120": {
-      "coverage_rmse_mean": 0.08322535919836845,
-      "coverage_rmse_median": 0.0867459849791907,
-      "total_mass_rel_err_median": 0.18983103640247145,
+      "coverage_rmse_mean": 0.08322535919836738,
+      "coverage_rmse_median": 0.08674598497918654,
+      "total_mass_rel_err_median": 0.18983103640245352,
       "molecules": 12
     },
     "240": {
-      "coverage_rmse_mean": 0.08137601617553675,
-      "coverage_rmse_median": 0.08344901160124922,
-      "total_mass_rel_err_median": 0.27015027304527567,
+      "coverage_rmse_mean": 0.08137601617553815,
+      "coverage_rmse_median": 0.08344901160124812,
+      "total_mass_rel_err_median": 0.27015027304527217,
       "molecules": 12
     }
   },
@@ -52,7 +52,7 @@
       "posterior_true_expected_recall": 0.8481746837185513,
       "richardson_lucy_true_expected_recall": 0.8822782754414454,
       "recall_gain_points": -3.410359172289412,
-      "posterior_coverage_rmse": 0.08506615815787612,
+      "posterior_coverage_rmse": 0.08506615815787631,
       "richardson_lucy_coverage_rmse": 0.0010754573247723092,
       "molecules": 12
     },
@@ -60,7 +60,7 @@
       "posterior_true_expected_recall": 0.8667290132320594,
       "richardson_lucy_true_expected_recall": 0.8376277896681571,
       "recall_gain_points": 2.9101223563902323,
-      "posterior_coverage_rmse": 0.11536538833676836,
+      "posterior_coverage_rmse": 0.11536538833676864,
       "richardson_lucy_coverage_rmse": 0.10088297315703597,
       "molecules": 12
     },
@@ -68,7 +68,7 @@
       "posterior_true_expected_recall": 0.9051028775530661,
       "richardson_lucy_true_expected_recall": 0.8540513157567448,
       "recall_gain_points": 5.1051561796321305,
-      "posterior_coverage_rmse": 0.1521427299544806,
+      "posterior_coverage_rmse": 0.15214272995448166,
       "richardson_lucy_coverage_rmse": 0.17745769522987317,
       "molecules": 12
     },
@@ -76,7 +76,7 @@
       "posterior_true_expected_recall": 0.8830899742619115,
       "richardson_lucy_true_expected_recall": 0.8341901129796551,
       "recall_gain_points": 4.889986128225643,
-      "posterior_coverage_rmse": 0.18987296002681106,
+      "posterior_coverage_rmse": 0.189872960026812,
       "richardson_lucy_coverage_rmse": 0.22462165222092367,
       "molecules": 12
     }
@@ -94,18 +94,68 @@
     "true_r": 3.0,
     "train_molecules": 60,
     "held_out_molecules": 60,
+    "calibrated_a0": 1.0,
+    "calibrated_count_prior_strength": 2.0,
+    "count_strength_curve": [
+      {
+        "strength": 0.5,
+        "coverage": 0.95,
+        "median_rel_err": 0.3697908076177123
+      },
+      {
+        "strength": 1.0,
+        "coverage": 0.9333333333333333,
+        "median_rel_err": 0.36636202993514067
+      },
+      {
+        "strength": 2.0,
+        "coverage": 0.9166666666666666,
+        "median_rel_err": 0.36355504528167815
+      },
+      {
+        "strength": 4.0,
+        "coverage": 0.8833333333333333,
+        "median_rel_err": 0.3498229551898665
+      },
+      {
+        "strength": 8.0,
+        "coverage": 0.8166666666666667,
+        "median_rel_err": 0.3613103499337442
+      },
+      {
+        "strength": 16.0,
+        "coverage": 0.6166666666666667,
+        "median_rel_err": 0.38260980919876153
+      },
+      {
+        "strength": 32.0,
+        "coverage": 0.55,
+        "median_rel_err": 0.3561419029284798
+      }
+    ],
+    "label_likelihood_curve": {
+      "0.01": -2.604322074383352,
+      "0.03": -0.4646614954079312,
+      "0.1": -0.4435787625968079,
+      "0.3": -0.4327711428799124,
+      "1.0": -0.41492756226472505,
+      "3.0": -0.42602309952187895
+    },
+    "label_likelihood_best_a0": 1.0,
     "regression_only_90pct_interval_coverage": 0.8333333333333334,
-    "posterior_90pct_interval_coverage": 0.38333333333333336,
-    "median_absolute_count_error": 9.38327639213848,
-    "median_inferred_count": 19.19692549091708,
+    "uncalibrated_90pct_interval_coverage": 0.38333333333333336,
+    "uncalibrated_median_rel_err": 0.3960245603104624,
+    "calibrated_90pct_interval_coverage": 0.8333333333333334,
+    "calibrated_median_rel_err": 0.4024042221336985,
+    "median_inferred_count": 28.67832043943811,
     "median_true_count": 27.0
   },
   "misspecification": {
     "inference_kernel_cutoff": 1.0,
     "generating_kernel_cutoff": 0.5,
-    "coverage_rmse_mean": 0.14159471281563146,
+    "coverage_rmse_mean": 0.1415947128156311,
     "total_mass_rel_err_median": 0.6311804120104396,
     "molecules": 12
   },
-  "elapsed_seconds": 44.2
+  "elapsed_seconds": 101.8
 }

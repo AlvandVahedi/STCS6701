@@ -71,3 +71,51 @@ def test_large_argument_stays_finite():
     g = GIG(p=5.0, a=4e4, b=4e4)
     assert np.isfinite([g.mean(), g.mean_inverse(), g.mean_log(), g.log_normaliser()]).all()
     assert g.mean() == pytest.approx(1.0, rel=.01)
+
+
+# -- regimes a real pool reaches, where kve itself underflows and the old identity cancelled away
+
+EXTREME = [(13012.0, 26058.0, 3.1), (-115.0, 8.0, 240.0), (-500.0, 46.0, 800.0),
+           (-16.8, 2.0, 50.0), (900.0, 1800.0, 1e-3)]
+
+
+def _quad_moments(p, a, b):
+    """E[x] and E[1/x] by quadrature in a window sized from the curvature at the mode."""
+    from scipy.integrate import quad
+    m = ((p - 1) + np.sqrt((p - 1) ** 2 + a * b)) / a
+    lg = lambda x: (p - 1) * np.log(x) - (a * x + b / x) / 2                    # noqa: E731
+    sd = 1.0 / np.sqrt((p - 1) / m ** 2 + b / m ** 3)
+    peak = lg(m)
+    f = lambda x, k=0.0: np.exp(lg(x) - peak + k * np.log(x))                   # noqa: E731
+    lo, hi = max(m - 18 * sd, m * 1e-9), m + 18 * sd
+    z = quad(f, lo, hi, limit=800)[0]
+    return (quad(lambda x: f(x, 1.0), lo, hi, limit=800)[0] / z,
+            quad(lambda x: f(x, -1.0), lo, hi, limit=800)[0] / z)
+
+
+@pytest.mark.parametrize('p,a,b', EXTREME)
+def test_moments_survive_extreme_orders(p, a, b):
+    """The order is r + n - N a0, so a pool of a few thousand drives |p| far past what kve holds."""
+    g = GIG(p=p, a=a, b=b)
+    mean, mean_inv = _quad_moments(p, a, b)
+    assert g.mean() == pytest.approx(mean, rel=3e-3)
+    assert g.mean_inverse() == pytest.approx(mean_inv, rel=3e-3)
+
+
+@pytest.mark.parametrize('p,a,b', EXTREME)
+def test_inverse_moment_stays_positive_and_finite(p, a, b):
+    """1/x is positive, so E[1/x] must be too: the subtractive identity could return it negative."""
+    g = GIG(p=p, a=a, b=b)
+    assert np.isfinite(g.mean_inverse()) and g.mean_inverse() > 0
+    assert np.isfinite(g.mean()) and g.mean() > 0
+    assert np.isfinite(g.mean_log())
+
+
+def test_no_warnings_at_extreme_parameters():
+    """A silent nan here propagates into E[1/Lambda] and poisons the whole field update."""
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        for p, a, b in EXTREME:
+            g = GIG(p=p, a=a, b=b)
+            g.mean(), g.mean_inverse(), g.mean_log()

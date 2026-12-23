@@ -30,6 +30,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from .calibrate import calibrate_prior, count_interval_coverage
 from .count import fit_count_model
 from .field import cavi_field
 from .generative import simulate_molecule, simulate_pool, triangular_kernel
@@ -106,7 +107,11 @@ def signal_degradation(rng, *, signals, molecules, beta, r, a0, n_candidates, it
 
 
 def count_calibration(rng, *, molecules, beta, r, a0, n_candidates, iters, draws) -> dict:
-    """Fit the count regression on one half, then check interval coverage on the held-out half."""
+    """Calibrate the prior on one half, then check interval coverage on the held-out half.
+
+    Both knobs are set by the held-out criteria in ``calibrate.py`` -- never on the evaluation half
+    -- and the uncalibrated default is scored alongside so the gain is visible.
+    """
     xs, ns, mols = [], [], []
     for _ in range(molecules):
         x = np.concatenate([[1.0], rng.normal(scale=.5, size=len(beta) - 1)])
@@ -119,22 +124,41 @@ def count_calibration(rng, *, molecules, beta, r, a0, n_candidates, iters, draws
     model = fit_count_model(xs[:cut], ns[:cut], steps=1500)
     lo, hi = model.predictive_interval(xs[cut:], .05, .95, draws=draws, seed=0)
     prior_cov = float(((ns[cut:] >= lo) & (ns[cut:] <= hi)).mean())
+
+    mu_fit = model.mu(xs[:cut])
+    inv0 = model.r / (model.r - 1) if model.r > 1 else 1.0
+    pools = [(m.K, m.p_hat, inv0 / float(mu_fit[k])) for k, m in enumerate(mols[:cut])]
+    fit_mols = [(m.K, m.p_hat, float(mu_fit[k]), m.n) for k, m in enumerate(mols[:cut])]
+    cal = calibrate_prior(pools, fit_mols, r=model.r, grid=[.01, .03, .1, .3, 1.0, 3.0],
+                          strengths=[.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0], folds=4, iters=iters)
+
     mu_held = model.mu(xs[cut:])
-    post_cov, inferred, abs_err = [], [], []
+    held = [(m.K, m.p_hat, float(mu_held[k]), m.n) for k, m in enumerate(mols[cut:])]
+    tuned_cov, tuned_err = count_interval_coverage(
+        held, a0=cal['a0'], r=model.r, iters=iters, draws=draws,
+        count_prior_strength=cal['count_prior_strength'])
+    base_cov, base_err = count_interval_coverage(held, a0=1.0, r=model.r, iters=iters, draws=draws)
+
+    inferred = []
     for k, m in enumerate(mols[cut:]):
-        post = infer_molecule(m.K, m.p_hat, mu=float(mu_held[k]), r=model.r, a0=a0,
-                              n_observed=None, iters=iters)
-        a, b = post.count_interval(.05, .95, draws=draws, seed=k)
-        post_cov.append(a <= m.n <= b)
+        post = infer_molecule(m.K, m.p_hat, mu=float(mu_held[k]), r=model.r, a0=cal['a0'],
+                              n_observed=None, iters=iters,
+                              count_prior_strength=cal['count_prior_strength'])
         inferred.append(post.e_count)
-        abs_err.append(abs(post.e_count - m.n))
     return {
         'fitted_beta': model.beta.tolist(), 'true_beta': list(map(float, beta)),
         'fitted_r': model.r, 'true_r': float(r),
         'train_molecules': cut, 'held_out_molecules': molecules - cut,
+        'calibrated_a0': cal['a0'], 'calibrated_count_prior_strength': cal['count_prior_strength'],
+        'count_strength_curve': cal['count_scale']['curve'],
+        'label_likelihood_curve': dict(zip(map(str, cal['label_selection'].grid),
+                                           cal['label_selection'].mean_loglik)),
+        'label_likelihood_best_a0': cal['label_selection'].loglik_best_a0,
         'regression_only_90pct_interval_coverage': prior_cov,
-        'posterior_90pct_interval_coverage': float(np.mean(post_cov)),
-        'median_absolute_count_error': float(np.median(abs_err)),
+        'uncalibrated_90pct_interval_coverage': base_cov,
+        'uncalibrated_median_rel_err': base_err,
+        'calibrated_90pct_interval_coverage': tuned_cov,
+        'calibrated_median_rel_err': tuned_err,
         'median_inferred_count': float(np.median(inferred)),
         'median_true_count': float(np.median(ns[cut:])),
     }

@@ -24,3 +24,6 @@ coverage_lab/
 
 # course handouts and write-ups kept locally, not published
 *.pdf
+
+# cached RMSD matrices from experiments/dmtl_shard_eval.py
+cache/

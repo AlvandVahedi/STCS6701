@@ -108,20 +108,32 @@ def eps_posterior(*, mu: float, r: float, field_mass: float, n_candidates: int, 
 
         GIG(p = r + n - N a0,  a = 2 (r + mu),  b = 2 a0 N sum_j E[lambda_j] / mu).
 
-    On a training molecule ``n_observed`` is the recorded count. On a test molecule the count is
-    latent and ``e_count`` carries E_q[n] instead, which iterating ``E_q[n] = mu E_q[eps]`` resolves.
+    On a test molecule the count is latent, and then the Poisson factor drops out *entirely*:
+
+        GIG(p = r - N a0,  a = 2 r,  b = 2 a0 N sum_j E[lambda_j] / mu).
+
+    This is worth being careful about. ``n`` is a leaf of the graph -- the field prior depends on
+    ``Lambda = mu eps``, not on ``n``, and nothing else is downstream of it -- so marginalising an
+    unobserved ``n`` over its own support contributes exactly 1, removing the ``eps**n`` term and the
+    ``e**(-mu eps)`` normaliser with it. Substituting E_q[n] for ``n`` instead is not a mean-field
+    update of a latent variable, it is the model's own prediction re-entered as data, and iterating
+    ``E_q[n] = mu E_q[eps]`` makes that a positive feedback loop. ``e_count`` is kept only so the
+    earlier behaviour can be reproduced; leave it as ``None``.
 
     Note what the ``-N a0`` exponent means in practice: the field contributes ``N`` Gamma factors to
     ``Lambda`` against the count's single Poisson one, so for ``N >> n`` the field's own total mass
-    dominates and the recorded count is attenuated. Raising ``a0`` sharpens the field prior but also
-    deepens that asymmetry. This is the model as specified rather than a defect, but it is the term
-    to watch when the inferred budget is off in the tail, and the reason ``a0`` is worth setting by
-    held-out predictive likelihood rather than by hand.
+    dominates and a recorded count is attenuated. Raising ``a0`` sharpens the field prior but also
+    deepens that asymmetry, which is why ``a0`` is set by held-out predictive likelihood in
+    ``calibrate.py`` rather than fixed by hand.
     """
-    count = n_observed if n_observed is not None else (0.0 if e_count is None else e_count)
-    p = r + count - n_candidates * a0
-    a = 2.0 * (r + mu)
     b = 2.0 * a0 * n_candidates * max(field_mass, 0.0) / mu
+    if n_observed is None and e_count is None:
+        p = r - n_candidates * a0                       # the count marginalises out completely
+        a = 2.0 * r
+    else:
+        count = n_observed if n_observed is not None else e_count
+        p = r + count - n_candidates * a0
+        a = 2.0 * (r + mu)
     if b == 0 and p <= 0:
         # no field mass and no count evidence: fall back to the prior, which is proper
         return GIG(p=max(r, 1e-6), a=2.0 * r, b=0.0)

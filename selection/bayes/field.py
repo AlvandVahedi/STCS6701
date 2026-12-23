@@ -85,6 +85,18 @@ class FieldPosterior:
         return gamma.ppf(lower, a, scale=1 / b), gamma.ppf(upper, a, scale=1 / b)
 
 
+def _row_mask(mask: torch.Tensor | None, K: torch.Tensor) -> torch.Tensor | None:
+    """Validate an observed-candidate mask: 1 where the label is used, 0 where it is held out."""
+    if mask is None:
+        return None
+    m = mask.to(K.dtype).reshape(-1)
+    if m.shape[0] != K.shape[0]:
+        raise ValueError(f'row_mask has {m.shape[0]} entries for {K.shape[0]} candidates')
+    if ((m < 0) | (m > 1)).any():
+        raise ValueError('row_mask entries must lie in [0, 1]')
+    return m
+
+
 def _alloc_sums(K: torch.Tensor, obs: torch.Tensor, lam_w: torch.Tensor) -> torch.Tensor:
     """sum_i E[w_ij] for every j, at O(N^2) in one matvec pair.
 
@@ -99,7 +111,8 @@ def _alloc_sums(K: torch.Tensor, obs: torch.Tensor, lam_w: torch.Tensor) -> torc
 def cavi_field(K: torch.Tensor, obs: torch.Tensor, *, a0: float = 1.0,
                e_inv_Lambda: float = 0.0, n_candidates: int | None = None,
                iters: int = 100, tol: float = 1e-7, geometric_mean: bool = True,
-               init: torch.Tensor | None = None, track_elbo: bool = True) -> FieldPosterior:
+               init: torch.Tensor | None = None, track_elbo: bool = True,
+               row_mask: torch.Tensor | None = None) -> FieldPosterior:
     """Coordinate ascent for q(lambda) q(w) on one molecule.
 
     ``obs`` is the coverage label per candidate: the observed ``y_i`` in {0, 1} on training
@@ -109,6 +122,11 @@ def cavi_field(K: torch.Tensor, obs: torch.Tensor, *, a0: float = 1.0,
     ``a0`` and ``e_inv_Lambda`` come from the count block: the prior is
     ``Gamma(a0, a0 N E[1/Lambda])``. Both at zero is the flat-prior limit with no count level, where
     this reduces to the deployed Richardson-Lucy point estimate.
+
+    ``row_mask`` marks which candidates' labels are used: 1 for observed, 0 for held out. A held-out
+    candidate drops out of both the allocation sums and the exposure ``sum_i K_ij``, which is what
+    makes it genuinely unobserved rather than observed to be zero -- the distinction
+    ``calibrate.py`` depends on when it scores a0 by held-out label likelihood.
 
     The reported ELBO drops additive terms that do not involve q(lambda) or q(w) -- the count
     block's own prior and entropy -- so it is the correct objective for these two blocks and is
@@ -123,7 +141,17 @@ def cavi_field(K: torch.Tensor, obs: torch.Tensor, *, a0: float = 1.0,
     N = K.shape[0]
     n_cand = N if n_candidates is None else n_candidates
     obs = obs.to(K.dtype).clamp(0, 1)
-    colsum = K.sum(0)                                   # sum_i K_ij, the rate contribution
+    mask = _row_mask(row_mask, K)
+    if mask is not None:
+        obs = obs * mask                                # a held-out row contributes no allocations
+        colsum = (K * mask.unsqueeze(1)).sum(0)         # and no exposure either
+    else:
+        colsum = K.sum(0)                               # sum_i K_ij, the rate contribution
+    if a0 * n_cand * e_inv_Lambda == 0 and float(colsum.min()) <= 0:
+        # a flat prior leaves a candidate with no exposure improper, which a hold-out can cause by
+        # removing that candidate's own diagonal term; name it rather than return a silent nan
+        raise ValueError('a candidate has zero exposure under a flat prior: pass e_inv_Lambda > 0 '
+                         'or keep every row observed')
     beta = torch.full((N,), a0 * n_cand * e_inv_Lambda, device=K.device, dtype=K.dtype) + colsum
     # start from a uniform field carrying the prior's total mass, or whatever the caller supplies
     if init is None:
@@ -139,7 +167,7 @@ def cavi_field(K: torch.Tensor, obs: torch.Tensor, *, a0: float = 1.0,
         if track_elbo:
             post.elbo.append(elbo_field(K, obs, post, a0=a0,
                                         e_inv_Lambda=e_inv_Lambda, n_candidates=n_cand,
-                                        geometric_mean=geometric_mean))
+                                        geometric_mean=geometric_mean, row_mask=mask))
         cur = post.mean
         shift = float((cur - prev).abs().max() / cur.abs().max().clamp_min(1e-30))
         prev = cur
@@ -152,7 +180,7 @@ def cavi_field(K: torch.Tensor, obs: torch.Tensor, *, a0: float = 1.0,
 
 def elbo_field(K: torch.Tensor, obs: torch.Tensor, post: FieldPosterior, *, a0: float,
                e_inv_Lambda: float, n_candidates: int | None = None,
-               geometric_mean: bool = True) -> float:
+               geometric_mean: bool = True, row_mask: torch.Tensor | None = None) -> float:
     """ELBO of the field and allocation blocks, up to terms constant in q(lambda), q(w).
 
     The allocation factorials cancel against q(w)'s entropy once the weights are at their complete
@@ -162,9 +190,13 @@ def elbo_field(K: torch.Tensor, obs: torch.Tensor, post: FieldPosterior, *, a0: 
     """
     N = K.shape[0]
     n_cand = N if n_candidates is None else n_candidates
+    mask = _row_mask(row_mask, K)
     lam_w = post.geometric_mean if geometric_mean else post.mean
     eta_w = K @ lam_w
     eta_mean = K @ post.mean
+    if mask is not None:                                # held-out rows leave the objective entirely
+        obs = obs * mask
+        eta_mean = eta_mean * mask
     data = float((obs * (eta_w + log1mexp(eta_w.clamp_min(1e-12)))).sum() - eta_mean.sum())
     b0 = a0 * n_cand * e_inv_Lambda
     e_log_lam = torch.digamma(post.alpha) - torch.log(post.beta)
