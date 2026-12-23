@@ -432,15 +432,20 @@ def kmedoids(P, B: int, seed=0) -> list[int]:
         S = torch.zeros((N, B), device=P.device, dtype=P.dtype)
         S.index_add_(1, lab, P)
         own = S.gather(1, lab[:, None]).squeeze(1)
-        # each cluster's medoid is its member with the smallest own-cluster sum; writing the
-        # candidates in descending order of that sum leaves the smallest as the surviving write.
-        # Ties are frequent (in a two-member cluster both members tie by symmetry), so they are
-        # broken towards the lowest index, matching what a per-cluster argmin would have returned:
-        # feeding the indices in descending order to a stable sort leaves the lowest index last.
-        desc = torch.arange(N - 1, -1, -1, device=P.device)
-        order = desc[torch.argsort(own[desc], descending=True, stable=True)]
-        nxt = cur.clone()
-        nxt[lab[order]] = order
+        # Each cluster's medoid is its member with the smallest own-cluster sum. This must not be
+        # done by ordering the writes and letting the last one win: an indexed write with repeated
+        # indices is nondeterministic on CUDA, so the surviving write is not the one the ordering
+        # intended (it picked a strictly worse medoid for 244 of 400 clusters on a real pool). Two
+        # order-independent reductions instead: the minimum sum per cluster, then the lowest index
+        # attaining it, which is also what a per-cluster argmin returns -- ties are frequent, since
+        # in a two-member cluster both members tie by symmetry.
+        lo = torch.full((B,), float('inf'), device=P.device, dtype=P.dtype)
+        lo.scatter_reduce_(0, lab, own, reduce='amin', include_self=True)
+        at_min = own == lo[lab]
+        pick = torch.full((B,), N, device=P.device, dtype=torch.long)
+        pick.scatter_reduce_(0, lab[at_min], torch.nonzero(at_min, as_tuple=True)[0],
+                             reduce='amin', include_self=True)
+        nxt = torch.where(pick < N, pick, cur)                # empty clusters keep their medoid
         if bool((torch.sort(nxt).values == torch.sort(cur).values).all()):
             break
         cur = nxt

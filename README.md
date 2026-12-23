@@ -227,62 +227,98 @@ repository is actually for is narrower and harder: on one held-out shard of a fr
 *choosing* `2n` out of `10n` beat the generator *returning* its own `2n`?
 
 `experiments/dmtl_shard_eval.py` answers it on shard 59 of a DMT-L pool over GEOM-DRUGS training
-molecules with at least 10 rotatable bonds — 65 molecules with 56 to 385 reference conformers, pools
-of 549 to 3823 candidates (10n generated, less a 0.6% validity and stereo filter). Everything fitted
-comes from shards 57 and 58: the coverage kernel (12.8M witness pairs, support 1.98 Å), the
-reference-likelihood classifier (286,180 candidates over 135 molecules, molecule-grouped 5-fold
-AUC 0.853, average precision 0.791), the count model, and both calibration stages. No molecular
-graph is shared with the test shard.
+molecules with at least 10 rotatable bonds -- 95 molecules with 56 to 893 reference conformers,
+pools of 549 to 8811 candidates (10n generated, less a small validity and stereo filter).
+Everything fitted comes from shards 57 and 58: the coverage kernel (support 1.98 A), the
+reference-likelihood classifier (651,770 candidates over 197 molecules, molecule-grouped 5-fold
+AUC 0.831, average precision 0.782), the count model and its covariates, and both calibration
+stages. No molecular graph is shared with the test shard.
 
-| arm (B = 2n) | COV-R ↑ | AMR-R ↓ | COV-P ↑ | AMR-P ↓ | paired COV-R gain |
+| arm (B = 2n) | COV-R | AMR-R | COV-P | AMR-P | paired COV-R gain |
 |---|---|---|---|---|---|
-| **DMT-L's own 2n** | 67.07 / 73.03 | 0.654 / 0.611 | 41.61 / 38.65 | 1.011 / 0.959 | — |
-| uniform random from the pool | 68.06 / 72.47 | 0.648 / 0.613 | 41.65 / 38.81 | 1.010 / 0.933 | +0.99 |
-| k-medoids | 72.58 / 76.79 | 0.602 / 0.560 | 41.82 / 38.65 | 1.005 / 0.940 | +5.51 ± 0.60 |
-| **CovSelect** | **74.84 / 79.43** | **0.594 / 0.565** | 31.80 / 27.73 | 1.120 / 1.093 | **+7.77 ± 0.72** |
-| posterior, mean field | 69.84 / 75.40 | 0.634 / 0.610 | 26.31 / 21.08 | 1.217 / 1.212 | +2.77 ± 1.22 |
-| posterior, precision-weighted | 46.48 / 48.48 | 0.816 / 0.782 | **61.00 / 61.36** | **0.830 / 0.663** | −20.59 ± 1.82 |
-| posterior, *inferred* budget | 68.37 / 79.52 | 0.636 / 0.598 | 27.24 / 21.68 | 1.207 / 1.165 | +1.30 ± 1.56 |
-| pool ceiling (all 10n) | 87.06 / 95.18 | 0.427 / 0.377 | 41.59 / 39.36 | 1.008 / 0.941 | +19.99 |
+| **DMT-L's own 2n** | 67.51 / 72.19 | 0.649 / 0.611 | 40.69 / 37.76 | 0.997 / 0.900 | — |
+| uniform random from the pool | 68.27 / 72.37 | 0.644 / 0.613 | 40.74 / 38.46 | 0.996 / 0.915 | +0.76 ± 0.46 |
+| k-medoids | 72.81 / 76.79 | 0.602 / 0.568 | 41.04 / 38.65 | 0.992 / 0.913 | +5.30 ± 0.48 |
+| **CovSelect** | **75.71 / 82.10** | **0.590 / 0.558** | 31.73 / 29.52 | 1.098 / 1.010 | **+8.20 ± 0.61** |
+| posterior, mean field | 70.82 / 78.40 | 0.629 / 0.608 | 25.87 / 22.93 | 1.195 / 1.151 | +3.31 ± 1.04 |
+| posterior, precision-weighted | 45.61 / 48.33 | 0.835 / 0.785 | **59.86 / 66.02** | **0.822 / 0.660** | −21.90 ± 1.55 |
+| posterior, *inferred* budget | 71.61 / 77.94 | 0.622 / 0.592 | 26.36 / 22.79 | 1.180 / 1.118 | +4.10 ± 1.23 |
+| pool ceiling (all 10n) | 87.75 / 94.21 | 0.434 / 0.404 | 40.79 / 38.16 | 0.994 / 0.893 | +19.99 |
 
 Mean / median across molecules; gains are paired per-molecule differences against DMT-L's own 2n,
-± one standard error.
+± one standard error. The inferred-budget arm returns 0.841x as many conformers as the others, so
+its row is the only one not at a matched budget.
 
-**Selection is worth about 8 points of coverage recall.** CovSelect gains 7.77 points of mean
-COV-R over the generator's own 2n, winning on 62 of 65 molecules and losing on none, at the same
-budget, from the same frozen samples, against the same references. Drawing `2n` uniformly from the
-same pool gains 0.99 points, inside the noise — so this is selection, not a better pool. The
-precision-weighted arm is the mirror image, +19.39 ± 1.27 points of COV-P on 64 of 65 molecules,
-paid for in recall.
+**Selection is worth about 8 points of coverage recall.** CovSelect gains 8.20 points of mean COV-R
+over the generator's own 2n, winning on 91 of 95 molecules and losing on 1, at the same budget, from
+the same frozen samples, against the same references. Drawing `2n` uniformly from the same pool
+gains 0.76 points -- so this is selection, not a better pool. The precision-weighted arm is the
+mirror image, +19.17 ± 1.01 points of COV-P on 93 of 95 molecules, paid for in recall.
 
-Two results here are not flattering and are the more interesting ones.
+**The inferred budget beats the baseline on fewer conformers.** +4.10 ± 1.23 points of recall while
+returning 84% as many structures, which is the arm the whole count block exists to serve: no oracle
+`n`, the budget set by `2 E_q[n]`. It still loses to CovSelect at the full oracle budget by the same
+4.1 points, so an inferred count costs about what selection gains.
 
-**The posterior field loses to plain coverage greedy** (69.84 against 74.84). The Bayesian machinery
+**The count, with `n` never supplied.** 90% interval coverage 0.832 against nominal 0.90, median
+inferred 287 against a true 292, median relative error 0.314, and rank correlation with the truth of
++0.56. Before the fixes above that was 0.000 coverage and a rank correlation of −0.93.
+
+**What the covariates had to be.** The count's point estimate was the binding constraint, and the
+first attempt to improve it failed informatively. Cheminformatic descriptors of the graph -- rings,
+aromatic rings, fraction sp3, TPSA, H-bond donors and acceptors, logP, amide bonds -- buy nothing:
+every graph set lands within 0.003 nats of the four-count baseline. What works is measuring the
+pool, on a fixed-size probe:
+
+| covariate set | held-out NB log likelihood |
+|---|---|
+| baseline: rotatable bonds, torsions, heavy atoms, all atoms | −6.5524 ± 0.0722 |
+| graph, 9 cheminformatic descriptors | −6.5492 ± 0.0571 |
+| probe diversity, 2 statistics | −6.5104 ± 0.0763 |
+| **probe diversity, 5 statistics (chosen)** | **−6.4262 ± 0.0568** |
+| graph and probe together, 7 | −6.4253 ± 0.0751 |
+
+Chosen on the training shards by molecule-grouped held-out likelihood under the one-standard-error
+rule, never by looking at the test shard. Adding the graph descriptors on top of the probe gains
+nothing, so the signal is entirely in the pool: how diverse the generator's own first 400 samples
+are predicts how many distinct reference states exist better than the molecule's topology does.
+
+Pool statistics need a fairness rule, because this pool is exactly 10n -- any statistic that scales
+with pool size hands the model the count it is inferring, which is why pool size itself was dropped
+as a covariate. They are measured on a probe of the same absolute size for every molecule, taken in
+generation order, which is also what a deployment would have: draw a probe batch, measure how
+diverse it is, then decide how many more to draw.
+
+**The reference-count range is part of the experiment, not a detail.** An earlier run capped at 400
+references found no covariate worth anything, which was an artifact of the cap rather than a fact
+about molecules: across all 6,977 pool molecules `heavy` correlates −0.45 with `log n` among those
+with more than 400 references, but −0.01 inside the 56–385 band, because restricting the range
+halves the spread of `log n` (0.84 to 0.47) and flattens the signal with it. The correlation is
+*negative* -- bigger molecules carry fewer references -- which says more about what a conformer
+search returns under a compute budget than about flexibility, and is the same caveat as the data
+section's: `n` reflects a protocol as much as a molecule.
+
+Two results are not flattering and are the more interesting ones.
+
+**The posterior field loses to plain coverage greedy** (70.82 against 75.71). The Bayesian machinery
 is not yet buying anything over CovSelect on recall. The most likely reason is the classifier: at
-AUC 0.853 the per-candidate score is informative but far from the near-noiseless regime, and the
+AUC 0.831 the per-candidate score is informative but far from the near-noiseless regime, and the
 synthetic arm below says the posterior only overtakes a point estimate once the score is *bad*,
 while CovSelect ignores the score entirely and optimises the thing being measured.
 
-**The inferred budget roughly matches the baseline rather than beating it** — +1.30 ± 1.56 points,
-which is not significant — while returning 88% as many conformers. Its median COV-R of 79.52 is the
-best of any arm, so it does well on typical molecules and poorly on the hard tail. That is the
-honest cost of replacing the oracle count, and it is bounded by how well `n` can be inferred at all.
+**Precision is where the field arms give ground.** Both unweighted posterior arms sit near 26 COV-P
+against the baseline's 40.69, because a field fitted for coverage spends its budget on breadth. The
+precision-weighted arm shows the knob works, but there is no setting here that matches the baseline
+on precision while beating it on recall.
 
-**The count, with `n` never supplied.** After the fix in the section above: 90% interval coverage
-0.877 against nominal 0.90, median inferred 194 against a true 212, median relative error 0.347, and
-rank correlation with the truth of +0.33 — against −0.93 and 0.000 coverage before it. So the
-interval is now honest and the point estimate is weak, and the reason is visible in the inputs
-rather than the inference: on these rot ≥ 10 molecules the graph descriptors carry almost no signal
-about the reference count (`corr(n_heavy, n_ref) = -0.12`), so `mu` sits near the training median for
-every molecule and the field has to supply the rest. Better covariates, not better inference, is
-what this needs.
-
-As a check on the measurement itself, the DMT-L 2n arm here reproduces the pool's own independently
-computed `cov_r_2r_0.75` to a mean absolute difference of 0.0018 and a correlation of 0.9997 across
-the 65 molecules, which validates the RMSD and scoring path end to end.
+As a check on the measurement itself, the DMT-L 2n arm reproduces the pool's own independently
+computed `cov_r_2r_0.75` to a mean absolute difference of 0.0018 and a correlation of 0.9997, which
+validates the RMSD and scoring path end to end.
 
 The pool, its reference sets and the cached features are external to this repository and are not
-distributed with it.
+distributed with it. A narrower earlier run, capped at 400 references, is kept in
+[`studies/dmtl_shard59_eval.json`](studies/dmtl_shard59_eval.json) for comparison; the run above is
+[`studies/dmtl_shard59_eval_wide.json`](studies/dmtl_shard59_eval_wide.json).
 
 ## Install and run
 
@@ -383,19 +419,25 @@ study, and the real-pool experiment — with 100 tests covering the conjugate up
 Richardson–Lucy limit, moment identities against quadrature at the orders a real pool reaches,
 parameter recovery, and the direction of the pool-size defect.
 
-Fixed since the first draft, all three found by measurement: the latent-count feedback loop, the
-cancelling GIG moment, and the pool-size-dependent prior strength. On the real pool that moved the
-count from 0.000 interval coverage and a −0.93 rank correlation to 0.877 and +0.33.
+Fixed since the first draft, all found by measurement rather than by rereading the derivation: the
+latent-count feedback loop, the cancelling GIG moment, and the pool-size-dependent prior strength.
+Together with the probe covariates, that moved the count from 0.000 interval coverage and a −0.93
+rank correlation to 0.832 and +0.56, and the inferred-budget arm from level with the generator to
+4.10 points above it on 84% of the conformers.
 
 Remaining, in the order they matter:
 
-- **Better count covariates.** The interval is calibrated but the point estimate is near-constant,
-  because rotatable bonds and atom counts barely predict `n` on flexible molecules. This now limits
-  the inferred-budget arm more than anything in the inference does.
+- **Better count covariates still.** Probe diversity lifted the rank correlation from +0.33 to
+  +0.56 and made the inferred-budget arm beat the baseline, but a median relative error of 0.31
+  still bounds that arm. The graph descriptors are exhausted; what is untried is a *larger* probe,
+  or probe statistics computed after a short relaxation rather than on raw samples.
 - **Why the posterior field loses to coverage greedy.** A selector that ignores the classifier beats
   one that uses it, at the same budget. Either the score is too weak to help at AUC 0.85, or the
   field is spending mass where the hard threshold does not reward it; the synthetic signal arm
   suggests the first, and an arm sweeping classifier quality on the real pool would settle it.
+- **A precision-respecting field.** Every unweighted posterior arm gives up 14 points of COV-P to
+  reach its recall; the weighted arm trades the other way. Neither matches the baseline's precision
+  while beating its recall, which a redundancy term derived from the posterior might.
 - SVI over the full training set for `beta, r`, which is still per-molecule gradient ascent.
 - The posterior predictive check, with the number of distinct reference states a returned ensemble
   covers as the discrepancy statistic — the one test that would catch a model right on average and
