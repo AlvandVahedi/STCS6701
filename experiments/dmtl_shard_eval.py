@@ -66,13 +66,128 @@ def load_molecules(cache: Path, pool: Path) -> dict:
     return mols
 
 
-def count_covariates(info) -> list[float]:
-    """[1, rotatable bonds, torsions, heavy atoms, all atoms] -- known before any sampling."""
-    return [1.0, float(info['rot']), float(info['tors']), float(info['n_heavy']),
-            float(info.get('atoms', info['n_heavy']))]
+# ------------------------------------------------------- count covariates
+#
+# Fairness rule for anything read off the pool: this pool is exactly 10n, so any statistic that
+# scales with pool size hands the model the very count it is meant to infer. Pool statistics are
+# therefore computed on a fixed-size *probe* -- the same absolute number of candidates for every
+# molecule, taken in generation order -- which is also what a deployment would have: draw a probe
+# batch, measure how diverse it is, then decide how many more to draw.
+
+def graph_descriptors(smi: str) -> dict:
+    """Cheminformatic descriptors of the molecular graph, known before any sampling."""
+    from rdkit import Chem
+    from rdkit.Chem import Descriptors, rdMolDescriptors
+    m = Chem.MolFromSmiles(smi)
+    if m is None:
+        return {}
+    ri = m.GetRingInfo()
+    heavy = max(m.GetNumHeavyAtoms(), 1)
+    return {
+        'mw': Descriptors.MolWt(m), 'tpsa': Descriptors.TPSA(m), 'logp': Descriptors.MolLogP(m),
+        'hbd': float(rdMolDescriptors.CalcNumHBD(m)), 'hba': float(rdMolDescriptors.CalcNumHBA(m)),
+        'rings': float(ri.NumRings()),
+        'arom_rings': float(rdMolDescriptors.CalcNumAromaticRings(m)),
+        'frac_sp3': rdMolDescriptors.CalcFractionCSP3(m),
+        'heteroatoms': float(rdMolDescriptors.CalcNumHeteroatoms(m)),
+        'amide': float(rdMolDescriptors.CalcNumAmideBonds(m)),
+        'ring_frac': ri.NumRings() / heavy,
+    }
 
 
-COUNT_FEATURES = ['intercept', 'rot', 'tors', 'n_heavy', 'n_atoms']
+def leader_clusters(P: np.ndarray, thresh: float) -> int:
+    """How many candidates are mutually more than ``thresh`` apart (greedy leader clustering).
+
+    A direct lower bound on how many distinct states the probe has found, and the pool statistic
+    most obviously related to how many distinct states exist.
+    """
+    taken = np.zeros(P.shape[0], dtype=bool)
+    k = 0
+    for i in range(P.shape[0]):
+        if taken[i]:
+            continue
+        k += 1
+        taken |= P[i] < thresh
+    return k
+
+
+def probe_statistics(P: np.ndarray, probe: int) -> dict:
+    """Diversity of a fixed-size probe batch: identical candidate count for every molecule."""
+    k = min(probe, P.shape[0])
+    sub = P[:k, :k]
+    eye = np.eye(k, dtype=bool)
+    off = sub[~eye]
+    nn = np.where(eye, np.inf, sub).min(1)
+    return {
+        'probe_clusters_050': float(leader_clusters(sub, .50)),
+        'probe_clusters_075': float(leader_clusters(sub, TAU)),
+        'probe_clusters_125': float(leader_clusters(sub, 1.25)),
+        'probe_nn_mean': float(nn[np.isfinite(nn)].mean()),
+        'probe_pair_mean': float(off.mean()),
+        'probe_dens_075': float((off < TAU).mean()),
+    }
+
+
+# Named covariate sets. Which one is used is decided by held-out likelihood on the training shards,
+# never by looking at the test shard -- see ``select_covariate_set``.
+COVARIATE_SETS = {
+    'baseline': ['rot', 'tors', 'n_heavy', 'n_atoms'],
+    'graph': ['rot', 'tors', 'n_heavy', 'rings', 'arom_rings', 'frac_sp3', 'tpsa', 'amide',
+              'ring_frac'],
+    'graph_small': ['rot', 'n_heavy', 'hbd', 'tpsa', 'logp'],
+    'probe': ['probe_clusters_050', 'probe_clusters_075', 'probe_clusters_125', 'probe_nn_mean',
+              'probe_pair_mean'],
+    'probe_small': ['probe_clusters_050', 'probe_dens_075'],
+    'graph_probe': ['rot', 'n_heavy', 'hbd', 'tpsa', 'frac_sp3', 'probe_clusters_050',
+                    'probe_dens_075'],
+}
+
+
+def select_covariate_set(train, *, folds=5, steps=2500, seed=0, verbose=False):
+    """Pick a covariate set by molecule-grouped held-out negative binomial likelihood.
+
+    The choice is itself held out: every set is scored by predicting the counts of molecules the
+    regression never saw, and only training-shard molecules take part. Ties are broken towards the
+    smaller set, since a covariate that does not pay for itself on held-out molecules is noise.
+    """
+    import torch
+
+    from bayes.count import fit_count_model, nb_log_likelihood
+
+    n = np.array([m['n_ref'] for m in train], dtype=float)
+    rng = np.random.default_rng(seed)
+    fold = rng.permutation(len(train)) % max(2, min(folds, len(train)))
+    table = []
+    for name, cols in COVARIATE_SETS.items():
+        raw = np.array([[1.0] + [m['cov'][c] for c in cols] for m in train])
+        lls = []
+        for f in range(fold.max() + 1):
+            te = fold == f
+            if te.all() or not te.any():
+                continue
+            xa, xb = raw[~te], raw[te]
+            centre = xa[:, 1:].mean(0)
+            scale = np.where(xa[:, 1:].std(0) > 0, xa[:, 1:].std(0), 1.0)
+            fit = fit_count_model(
+                np.column_stack([xa[:, :1], (xa[:, 1:] - centre) / scale]), n[~te], steps=steps)
+            mu = fit.mu(np.column_stack([xb[:, :1], (xb[:, 1:] - centre) / scale]))
+            lls.append(float(nb_log_likelihood(torch.as_tensor(n[te]), torch.as_tensor(mu),
+                                               torch.tensor(fit.r)).mean()))
+        mean = float(np.mean(lls))
+        se = float(np.std(lls, ddof=1) / np.sqrt(len(lls))) if len(lls) > 1 else float('nan')
+        table.append({'name': name, 'covariates': cols, 'held_out_loglik': mean, 'se': se,
+                      'n_covariates': len(cols)})
+        if verbose:
+            say(f'  {name:<14s} {len(cols):2d} covariates, held-out log lik {mean:8.4f} '
+                f'+/- {se:.4f}')
+    # the one-standard-error rule, with the tolerance set by the BEST set's standard error rather
+    # than each candidate's own: scored by its own, a high-variance set admits itself and then wins
+    # the simplicity tie-break while being plainly worse
+    best = max(table, key=lambda t: t['held_out_loglik'])
+    tol = best['se'] if np.isfinite(best['se']) else 0.0
+    within = [t for t in table if t['held_out_loglik'] >= best['held_out_loglik'] - tol]
+    chosen = min(within, key=lambda t: (t['n_covariates'], -t['held_out_loglik']))
+    return chosen, table
 
 
 def rmsd_matrices(smi, info, ref_mols, feat, device, chunk_pairs):
@@ -150,7 +265,7 @@ FEATURE_NAMES = ([f'density_{r}' for r in (.25, .5, .75, 1.0, 1.5, 2.0)]
 
 
 def prepare(cache: Path, pool: Path, shards, molecules, *, max_refs, limit, device, chunk_pairs,
-            scratch: Path, tag: str) -> list[dict]:
+            scratch: Path, tag: str, probe: int = 400) -> list[dict]:
     """Load or build everything one molecule needs, caching the RMSD matrices on disk."""
     import torch
     index = {smi: i for i, smi in enumerate(molecules)}
@@ -183,10 +298,15 @@ def prepare(cache: Path, pool: Path, shards, molecules, *, max_refs, limit, devi
             say(f'  {tag} {i}: pool {D.shape[0]} x refs {D.shape[1]}, {nperm} perms, '
                 f'unmapped {unmapped}, {time.time() - t0:.1f}s')
         predmin = D.min(1)
+        cov = {'rot': float(info['rot']), 'tors': float(info['tors']),
+               'n_heavy': float(info['n_heavy']),
+               'n_atoms': float(info.get('atoms', info['n_heavy']))}
+        cov.update(graph_descriptors(smi))
+        cov.update(probe_statistics(P, probe))
         out.append({'smi': smi, 'idx': i, 'n_ref': int(D.shape[1]), 'n_pool': int(D.shape[0]),
                     'D': D, 'P': P, 'predmin': predmin, 'y': (predmin < TAU).astype(np.float64),
                     'X': candidate_features(P, feat, info['n_heavy']),
-                    'n_heavy': info['n_heavy'], 'x_count': count_covariates(info),
+                    'n_heavy': info['n_heavy'], 'cov': cov,
                     'cov_r_10r': info.get('cov_r_10r', np.nan),
                     'cov_r_2r_recorded': info.get('cov_r_2r_recorded', np.nan)})
         del feat
@@ -306,12 +426,21 @@ def kmedoids(P, B: int, seed=0) -> list[int]:
     cur = torch.randperm(N, generator=g)[:B].to(P.device)
     for _ in range(25):
         lab = torch.argmin(P[:, cur], dim=1)
+        # within-cluster distance sums for every point at once: S[i, k] = sum over members j of
+        # cluster k of P[i, j]. A scatter-add over columns costs O(N^2), where looping the clusters
+        # and slicing each one costs O(B) kernel launches -- at B ~ 2000 that dominated the run.
+        S = torch.zeros((N, B), device=P.device, dtype=P.dtype)
+        S.index_add_(1, lab, P)
+        own = S.gather(1, lab[:, None]).squeeze(1)
+        # each cluster's medoid is its member with the smallest own-cluster sum; writing the
+        # candidates in descending order of that sum leaves the smallest as the surviving write.
+        # Ties are frequent (in a two-member cluster both members tie by symmetry), so they are
+        # broken towards the lowest index, matching what a per-cluster argmin would have returned:
+        # feeding the indices in descending order to a stable sort leaves the lowest index last.
+        desc = torch.arange(N - 1, -1, -1, device=P.device)
+        order = desc[torch.argsort(own[desc], descending=True, stable=True)]
         nxt = cur.clone()
-        for k in range(B):
-            members = torch.nonzero(lab == k, as_tuple=True)[0]
-            if not len(members):
-                continue
-            nxt[k] = members[torch.argmin(P[members][:, members].sum(1))]
+        nxt[lab[order]] = order
         if bool((torch.sort(nxt).values == torch.sort(cur).values).all()):
             break
         cur = nxt
@@ -338,6 +467,10 @@ def main() -> None:
     ap.add_argument('--scratch', default=os.environ.get('ROT10_SCRATCH', 'cache/rot10_eval'),
                     help='where the RMSD matrices are cached between runs')
     ap.add_argument('--out', default=None)
+    ap.add_argument('--probe', type=int, default=400,
+                    help='fixed-size probe batch the pool covariates are measured on')
+    ap.add_argument('--covariates', default=None, choices=sorted(COVARIATE_SETS),
+                    help='override the held-out choice of covariate set')
     ap.add_argument('--calib-molecules', type=int, default=48,
                     help='subsample of the training molecules used for prior calibration')
     ap.add_argument('--mu-precision', type=float, default=.5,
@@ -368,9 +501,10 @@ def main() -> None:
 
     train = prepare(cache, pool, set(a.train_shards), molecules, max_refs=a.max_refs,
                     limit=a.limit_train, device=a.device, chunk_pairs=a.chunk_pairs,
-                    scratch=scratch, tag='train')
+                    scratch=scratch, tag='train', probe=a.probe)
     test = prepare(cache, pool, {a.shard}, molecules, max_refs=a.max_refs, limit=a.limit_test,
-                   device=a.device, chunk_pairs=a.chunk_pairs, scratch=scratch, tag='test')
+                   device=a.device, chunk_pairs=a.chunk_pairs, scratch=scratch, tag='test',
+                   probe=a.probe)
     if not train or not test:
         raise SystemExit('nothing to do: check --cache, --shard and --max-refs')
 
@@ -399,8 +533,19 @@ def main() -> None:
         f'{np.mean([c[0] for c in cv_auc]):.3f}, average precision '
         f'{np.mean([c[1] for c in cv_auc]):.3f}')
 
+    say('choosing the count covariates by held-out likelihood on the training shards')
+    chosen, cov_table = select_covariate_set(train, folds=5, seed=a.seed, verbose=True)
+    if a.covariates:
+        chosen = next(t for t in cov_table if t['name'] == a.covariates)
+        say(f'  overridden on the command line: {chosen["name"]}')
+    cov_cols = chosen['covariates']
+    say(f'  chosen: {chosen["name"]} -- {", ".join(cov_cols)}')
+
+    def x_count(m):
+        return [1.0] + [m['cov'][c] for c in cov_cols]
+
     say('fitting the count model on the training shards')
-    xtr_raw = np.array([m['x_count'] for m in train])
+    xtr_raw = np.array([x_count(m) for m in train])
     ntr = np.array([m['n_ref'] for m in train], dtype=float)
     # standardise the non-intercept covariates on the training shards: an unscaled design lets the
     # fit extrapolate to absurd mu on a test molecule outside the training range
@@ -412,7 +557,7 @@ def main() -> None:
         return np.column_stack([r[:, :1], (r[:, 1:] - centre) / scale])
 
     xtr = design(xtr_raw)
-    count = fit_count_model(xtr, ntr, steps=2500, feature_names=COUNT_FEATURES)
+    count = fit_count_model(xtr, ntr, steps=2500, feature_names=['intercept'] + cov_cols)
     say(f'  beta {np.round(count.beta, 4)}, r {count.r:.3f}, mean log lik '
         f'{count.mean_log_likelihood:.4f}')
 
@@ -425,7 +570,7 @@ def main() -> None:
     for m in calib:
         K = torch.as_tensor(apply_kernel(m['P'], kern), dtype=torch.float64, device=dev)
         p = torch.as_tensor(clf.predict_proba(m['X'])[:, 1], dtype=torch.float64, device=dev)
-        mu = float(count.mu(design(m['x_count']))[0])
+        mu = float(count.mu(design(x_count(m)))[0])
         pools.append((K, p, inv0 / mu))
         mols_for_count.append((K, p, mu, m['n_ref']))
     cal = calibrate_prior(pools, mols_for_count, r=count.r,
@@ -444,7 +589,7 @@ def main() -> None:
         K = torch.as_tensor(apply_kernel(m['P'], kern), dtype=torch.float64, device=dev)
         Pt = torch.as_tensor(m['P'], dtype=torch.float64, device=dev)
         p = torch.as_tensor(clf.predict_proba(m['X'])[:, 1], dtype=torch.float64, device=dev)
-        mu = float(count.mu(design(m['x_count']))[0])
+        mu = float(count.mu(design(x_count(m)))[0])
         post = infer_molecule(K, p, mu=mu, r=count.r, a0=cal['a0'], n_observed=None, iters=60,
                               track_elbo=False,
                               count_prior_strength=cal['count_prior_strength'])
@@ -495,7 +640,10 @@ def main() -> None:
 
     settings = {k: v for k, v in vars(a).items()
                 if k not in ('cache', 'pool', 'confllm', 'scratch', 'out')}
-    result = {'settings': settings, 'kernel': kern, 'count_model': {
+    result = {'settings': settings, 'kernel': kern,
+              'covariate_selection': {'chosen': chosen['name'], 'covariates': cov_cols,
+                                      'table': cov_table},
+              'count_model': {
         'beta': count.beta.tolist(), 'r': count.r, 'features': count.feature_names,
         'centre': centre.tolist(), 'scale': scale.tolist(),
         'mean_log_likelihood': count.mean_log_likelihood, 'n_molecules': count.n_molecules},
