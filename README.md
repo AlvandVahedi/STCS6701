@@ -180,6 +180,7 @@ scripts/                     end-to-end drivers for the point-estimate results
 experiments/
   dmtl_shard_eval.py         the real-pool experiment: 2n from 10n against the generator's own 2n
   witness_weight_study.py    why the field lost to CovSelect: ceilings, the radius sweep, ablations
+  basin_regressor.py         regressing basin reference counts directly: a negative result
   tune_posterior.py          the weighting sweep, scored on held-out training molecules
 studies/                     committed runs of both
 ```
@@ -429,12 +430,48 @@ bottom matters most: the oracle weighting at basin resolution keeps essentially 
 a weighting that resolves 0.75 Å basins but not individual conformers would be enough. The target is
 reachable in principle and the estimator is what falls short.
 
-One measurement explains why, and bounds what to try next. The density-ratio weight has a rank
-correlation of about 0.0 with the pointwise oracle but 0.29 with it at basin level. The pointwise
-number is a property of the target rather than a verdict on the estimator: the oracle weight is
-one-hot inside a basin, and which of fifteen near-identical conformers happens to be closest to a
-reference is close to a coin flip that no feature predicts. The basin-level 0.29 is the real
-measure, and the distance from 0.271 to 1.0 is the remaining nine points.
+The density-ratio weight has a rank correlation of 0.008 with the pointwise oracle and 0.271 with it
+at basin level. The pointwise number is a property of the target rather than a verdict on the
+estimator: the oracle weight is one-hot inside a basin, and which of fifteen near-identical
+conformers happens to be closest to a reference is close to a coin flip that no feature predicts.
+
+It is tempting to read the basin-level 0.271 as the gap to close, and that reading is wrong -- the
+next section is what rules it out.
+
+### Regressing the basin count directly, and why it does not help
+
+If basin resolution suffices and the training shards record every basin's true reference count, the
+obvious move is to stop inferring that count through a per-candidate score and regress it:
+`experiments/basin_regressor.py` fits 171,492 basins over 173 molecules on sixteen basin features
+(size, score summaries, energy, isolation, local pool mass at four radii) and weights each candidate
+by predicted count over basin size. It does not work, and the null model is why:
+
+| arm | COV-R | vs CovSelect | basin Spearman with the true count |
+|---|---|---|---|
+| CovSelect | 72.62 | — | — |
+| **density ratio** | **74.32** | **+1.70 ± 0.46** | 0.271 |
+| regressed, 16 features | 73.49 | +0.87 ± 0.39 | 0.276 |
+| size alone (the null model) | 73.53 | +0.91 ± 0.39 | **0.315** |
+| oracle at basin resolution | 82.87 | +10.25 ± 1.76 | 1.0 |
+
+Two things follow, and the second corrects this file's own earlier framing.
+
+**Direct supervision buys nothing.** Sixteen features do not beat predicting the count from basin
+size alone, which carries no reference information whatever. What the regressor learns beyond
+"bigger basins hold more references" does not survive contact with a held-out molecule.
+
+**Basin rank correlation is not a sufficient statistic for recall, so the distance from 0.271 to 1.0
+is not the gap.** The size-only null has the *highest* basin correlation of the three, 0.315, and
+delivers barely half the density ratio's gain, which settles it: ranking basins correctly is not the
+same as weighting them correctly. Spearman ignores magnitudes and the greedy is sensitive to them,
+particularly among the basins at the margin of selection. Any further attempt here needs a target
+that tracks the objective rather than the ranking.
+
+What the comparison does establish is where the +1.70 comes from. Weighting by basin geometry alone
+is worth +0.91 of it and the classifier's reference signal adds the remaining +0.79, so about half
+the gain is pure de-duplication of an oversampled pool and half is knowing where the references are.
+The committed run is in
+[`studies/basin_regressor_study.json`](studies/basin_regressor_study.json).
 
 
 The pool, its reference sets and the cached features are external to this repository and are not
@@ -557,8 +594,10 @@ Remaining, in the order they matter:
   or probe statistics computed after a short relaxation rather than on raw samples.
 - **Closing the rest of the witness-weight gap.** The density ratio recovers 14% of the twelve
   points CovSelect leaves on the table, and the oracle shows the other ten are reachable at basin
-  resolution. The estimator's basin-level rank correlation with the oracle is 0.29; raising it is
-  now the single highest-value piece of work in the repository.
+  resolution. Two routes are closed by measurement rather than open: regressing the basin count
+  directly does not beat predicting it from basin size, and basin rank correlation is not the
+  quantity to optimise. Untried is a target that tracks the greedy's own objective -- the marginal
+  value of covering a basin -- rather than the count or its ranking.
 - **A precision-respecting field.** Every unweighted posterior arm gives up 14 points of COV-P to
   reach its recall; the weighted arm trades the other way. Neither matches the baseline's precision
   while beating its recall, which a redundancy term derived from the posterior might.
