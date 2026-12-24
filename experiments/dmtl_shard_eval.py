@@ -237,6 +237,9 @@ def rmsd_matrices(smi, info, ref_mols, feat, device, chunk_pairs):
     return out
 
 
+GEOMETRY_ONLY = False      # set by --geometry-only: drop every energy and force column
+
+
 def candidate_features(P: np.ndarray, feat: dict, n_heavy: int) -> np.ndarray:
     """Features computable before any reference is seen: pool geometry, energy, forces.
 
@@ -249,6 +252,9 @@ def candidate_features(P: np.ndarray, feat: dict, n_heavy: int) -> np.ndarray:
     knn = [srt[:, min(k, N - 1)] for k in (1, 2, 5, 10, 25, 50)]
     E = np.asarray(feat['E'], dtype=np.float64)
     rank = np.argsort(np.argsort(E)) / max(N - 1, 1)
+    if GEOMETRY_ONLY:
+        # what a cache without single points can offer, as in geom_test_eval.py
+        return np.column_stack(dens + knn + [np.full(N, float(n_heavy)), np.full(N, float(N))])
     cols = dens + knn + [
         rank, E - E.min(), np.clip(E - np.median(E), -50, 50),
         np.asarray(feat['Fmax'], dtype=np.float64),
@@ -515,6 +521,8 @@ def main() -> None:
                     help='override the held-out choice of covariate set')
     ap.add_argument('--calib-molecules', type=int, default=48,
                     help='subsample of the training molecules used for prior calibration')
+    ap.add_argument('--geometry-only', action='store_true',
+                    help='drop the energy and force features, as a cache without single points must')
     ap.add_argument('--ratio-radius', type=float, default=TAU,
                     help='ball radius for the density-ratio weight; tuned to 0.75 A on the '
                          'training shards, where the optimum sits exactly at the metric threshold')
@@ -522,6 +530,11 @@ def main() -> None:
                     help='precision weight for the balanced arm')
     ap.add_argument('--seed', type=int, default=0)
     a = ap.parse_args()
+    if a.geometry_only:
+        global GEOMETRY_ONLY, FEATURE_NAMES
+        GEOMETRY_ONLY = True
+        FEATURE_NAMES = [c for c in FEATURE_NAMES
+                         if not c.startswith(('energy_', 'force_'))]
 
     for name in ('cache', 'pool', 'confllm'):
         if not getattr(a, name):
