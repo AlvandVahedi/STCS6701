@@ -396,6 +396,43 @@ def score(D: np.ndarray, sel) -> dict:
 
 # ---------------------------------------------------------------- selectors
 
+def density_ratio_weight(p, P, *, radius: float = TAU):
+    """Expected references per *pool candidate* in a ball: the model's importance weight.
+
+    CovSelect and the posterior run the same greedy over the same kernel and differ only in how they
+    weight witnesses -- CovSelect by 1, the posterior by the field read pointwise -- so CovSelect is
+    the posterior at a flat field. Which weighting is right follows from what the objective is an
+    estimate *of*. If the pool's points sample a density g and the references have density f,
+
+        integral f c  =  E_{x~g}[ (f/g)(x) c(x) ]  ~  (1/N) sum_i (f/g)(x_i) c(x_i)
+
+    so the weight that makes the greedy an unbiased estimate of expected reference coverage is the
+    density ratio f/g, not a density. Both halves are available at the metric's own radius, and that
+    they be at the *same* radius is the whole point:
+
+      numerator    -log(1 - p) is, under the Poisson link p = 1 - exp(-eta), exactly the expected
+                   number of references within ``radius`` of a candidate, because being within
+                   0.75 A of some reference is the event the classifier is trained on
+      denominator  the number of pool candidates within the same ball, observed directly
+
+    Their ratio is expected references per candidate. Where the generator oversamples a basin the
+    denominator outgrows the numerator and the weight falls, so budget stops being spent covering
+    candidates no reference needs -- and where the pool already looks like the reference set the
+    ratio is constant and the selector reduces to CovSelect, which is the right limit.
+
+    Note what this does *not* use: the deconvolved field. Fitting K lambda = -log(1 - p) with a
+    kernel of ~2 A support leaves lambda's fine structure unidentified, and substituting it here
+    measured 6.8 points *worse* than using the score directly. The model supplies the form -- the
+    Poisson link and the importance weight -- and the deconvolution is the step to skip.
+    """
+    import torch
+    eta = -torch.log1p(-p.clamp(max=1 - 1e-6))
+    share = (P < radius).to(eta.dtype).sum(1).clamp_min(1.0)
+    w = eta / share
+    m = float(w.mean())
+    return torch.ones_like(w) if m <= 0 else w / m
+
+
 def greedy_pool_coverage(K, B: int) -> list[int]:
     """CovSelect: greedily cover the pool itself under the kernel, no trained prior needed.
 
@@ -478,6 +515,9 @@ def main() -> None:
                     help='override the held-out choice of covariate set')
     ap.add_argument('--calib-molecules', type=int, default=48,
                     help='subsample of the training molecules used for prior calibration')
+    ap.add_argument('--ratio-radius', type=float, default=TAU,
+                    help='ball radius for the density-ratio weight; tuned to 0.75 A on the '
+                         'training shards, where the optimum sits exactly at the metric threshold')
     ap.add_argument('--mu-precision', type=float, default=.5,
                     help='precision weight for the balanced arm')
     ap.add_argument('--seed', type=int, default=0)
@@ -498,6 +538,7 @@ def main() -> None:
     from bayes.calibrate import calibrate_prior
     from bayes.count import fit_count_model
     from bayes.joint import infer_molecule, select_ensemble
+    from reference_field import expected_greedy
 
     scratch = Path(a.scratch)
     scratch.mkdir(parents=True, exist_ok=True)
@@ -601,6 +642,11 @@ def main() -> None:
         sel_post, _ = select_ensemble(K, post, budget=B)
         sel_inf, _ = select_ensemble(K, post)
         sel_bal, _ = select_ensemble(K, post, budget=B, mu_precision=a.mu_precision)
+        w_ratio = density_ratio_weight(p, Pt, radius=a.ratio_radius)
+        q_ratio = -torch.expm1(-(K @ w_ratio))
+        sel_ratio, _ = expected_greedy(K, w_ratio, q_ratio, B, 0.0, 1.0)
+        sel_ratio_inf, _ = expected_greedy(K, w_ratio, q_ratio,
+                                           max(1, min(int(round(2 * post.e_count)), N)), 0.0, 1.0)
         arms = {
             'dmtl_2n': list(range(B)),
             'random_2n': list(rng.choice(N, size=B, replace=False)),
@@ -609,6 +655,8 @@ def main() -> None:
             'posterior_2n': sel_post,
             'posterior_balanced': sel_bal,
             'posterior_inferred': sel_inf,
+            'ratio_2n': sel_ratio,
+            'ratio_inferred': sel_ratio_inf,
             'pool_ceiling': list(range(N)),
         }
         row = {'smi': m['smi'], 'idx': m['idx'], 'n_ref': n, 'n_pool': N, 'budget': B,

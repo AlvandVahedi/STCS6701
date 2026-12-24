@@ -179,6 +179,8 @@ evaluate_confs.py            the benchmark evaluator: recall, precision and thei
 scripts/                     end-to-end drivers for the point-estimate results
 experiments/
   dmtl_shard_eval.py         the real-pool experiment: 2n from 10n against the generator's own 2n
+  witness_weight_study.py    why the field lost to CovSelect: ceilings, the radius sweep, ablations
+  tune_posterior.py          the weighting sweep, scored on held-out training molecules
 studies/                     committed runs of both
 ```
 
@@ -243,6 +245,8 @@ stages. No molecular graph is shared with the test shard.
 | posterior, mean field | 70.82 / 78.40 | 0.629 / 0.608 | 25.87 / 22.93 | 1.195 / 1.151 | +3.31 ± 1.04 |
 | posterior, precision-weighted | 45.61 / 48.33 | 0.835 / 0.785 | **59.86 / 66.02** | **0.822 / 0.660** | −21.90 ± 1.55 |
 | posterior, *inferred* budget | 71.61 / 77.94 | 0.622 / 0.592 | 26.36 / 22.79 | 1.180 / 1.118 | +4.10 ± 1.23 |
+| **density ratio, B = 2n** | **77.34 / 83.27** | 0.596 / 0.559 | 31.63 / 29.02 | 1.050 / 0.957 | **+9.83 ± 0.65** |
+| **density ratio, inferred budget** | **77.40 / 83.94** | **0.594 / 0.542** | 32.33 / 29.78 | 1.047 / 0.949 | **+9.89 ± 0.92** |
 | pool ceiling (all 10n) | 87.75 / 94.21 | 0.434 / 0.404 | 40.79 / 38.16 | 0.994 / 0.893 | +19.99 |
 
 Mean / median across molecules; gains are paired per-molecule differences against DMT-L's own 2n,
@@ -298,13 +302,10 @@ halves the spread of `log n` (0.84 to 0.47) and flattens the signal with it. The
 search returns under a compute budget than about flexibility, and is the same caveat as the data
 section's: `n` reflects a protocol as much as a molecule.
 
-Two results are not flattering and are the more interesting ones.
-
-**The posterior field loses to plain coverage greedy** (70.82 against 75.71). The Bayesian machinery
-is not yet buying anything over CovSelect on recall. The most likely reason is the classifier: at
-AUC 0.831 the per-candidate score is informative but far from the near-noiseless regime, and the
-synthetic arm below says the posterior only overtakes a point estimate once the score is *bad*,
-while CovSelect ignores the score entirely and optimises the thing being measured.
+**The posterior field read pointwise loses to plain coverage greedy** (70.82 against 75.71), which
+was the main open problem and is addressed in the next section: the fault is in what the field is
+asked to supply, not in the model, and correcting the witness weight turns the five-point deficit
+into a 1.63-point win over CovSelect.
 
 **Precision is where the field arms give ground.** Both unweighted posterior arms sit near 26 COV-P
 against the baseline's 40.69, because a field fitted for coverage spends its budget on breadth. The
@@ -314,6 +315,127 @@ on precision while beating it on recall.
 As a check on the measurement itself, the DMT-L 2n arm reproduces the pool's own independently
 computed `cov_r_2r_0.75` to a mean absolute difference of 0.0018 and a correlation of 0.9997, which
 validates the RMSD and scoring path end to end.
+
+## Beating CovSelect: the witness weight is a density ratio
+
+The posterior arms above lose to CovSelect by about five points of recall, and the reason turns out
+to be narrow and fixable. Strip the precision and redundancy terms and the two selectors run the
+*same* greedy over the *same* kernel, differing only in a weight:
+
+    posterior   gain_c = sum_i w_i max(K_ic - cur_i, 0),   w = lambda / n_ref
+    CovSelect   gain_c = sum_i      max(K_ic - cur_i, 0),   i.e. w = 1
+
+So CovSelect *is* the posterior at a flat field, and a posterior that loses to it is one whose
+fitted field is a worse witness weighting than uniform. That reframes the problem: not the model's
+form, but what the weight is an estimate of.
+
+**The objective is an integral against the wrong measure.** The greedy sums over *pool candidates*,
+so if the pool's points sample a density `g` while the references have density `f`,
+
+    integral f c  =  E_{x~g}[ (f/g)(x) c(x) ]  ~  (1/N) sum_i (f/g)(x_i) c(x_i)
+
+and the weight that makes the greedy an unbiased estimate of expected reference coverage is the
+density *ratio* `f/g`, not a density. Both halves are available at the metric's own radius, and
+their sharing a radius is the whole point:
+
+| | |
+|---|---|
+| numerator | `-log(1 - p)` is, under the Poisson link `p = 1 - exp(-eta)`, exactly the expected number of references within 0.75 Å of a candidate — being within 0.75 Å of some reference is the event the classifier is trained on |
+| denominator | the number of pool candidates within that same ball, observed directly |
+
+Their ratio is expected references *per pool candidate*. Where the generator oversamples a basin the
+denominator outgrows the numerator and the weight falls, so budget stops being spent covering
+candidates no reference needs; where the pool already looks like the reference set the ratio is
+constant and the selector reduces to CovSelect, which is the right limit.
+
+**On the held-out shard, paired per molecule against CovSelect** (95 molecules, `B = 2n`, 0.75 Å):
+
+| arm | COV-R | vs CovSelect | *t* | wins |
+|---|---|---|---|---|
+| DMT-L's own 2n | 67.51 / 72.19 | −8.20 ± 0.61 | −13.4 | 1/95 |
+| k-medoids | 72.81 / 76.79 | −2.90 ± 0.51 | −5.8 | 16/95 |
+| posterior, field read pointwise | 70.82 / 78.40 | −4.89 ± 0.77 | −6.3 | 20/95 |
+| CovSelect | 75.71 / 82.10 | — | — | — |
+| **density ratio, B = 2n** | **77.34 / 83.27** | **+1.63 ± 0.34** | **+4.8** | **64/95** |
+| **density ratio, inferred budget** | **77.40 / 83.94** | **+1.69 ± 0.73** | +2.3 | 47/95 |
+| pool ceiling (all 10n) | 87.75 / 94.21 | +12.04 | — | — |
+
+The weight was tuned on training-shard molecules alone, with the kernel and classifier fitted on the
+molecules it was *not* scored on; the tuning estimate was +1.70 ± 0.46 and the held-out shard gave
++1.63 ± 0.34, so it transferred rather than fitted. Against the generator's own 2n it is +9.83 ±
+0.65 on 94 of 95 molecules. The inferred-budget row beats CovSelect while returning 84% as many
+conformers, and CovSelect needs the oracle `n` to be given to it.
+
+Precision is unchanged (COV-P −0.001 ± 0.004) and AMR-P improves (−0.048 ± 0.007), so the recall is
+not bought from the other metrics.
+
+### What the ablations say
+
+`experiments/witness_weight_study.py` is the evidence chain, on training-shard molecules.
+
+**The radius has to match the metric.** Sweeping the denominator's ball radius puts the optimum
+exactly at 0.75 Å, the threshold the metric itself uses -- which is what makes the mechanism
+credible rather than a fitted coincidence:
+
+| denominator radius | vs CovSelect |
+|---|---|
+| 0.4 Å | −1.76 ± 0.87 |
+| 0.6 Å | +1.17 ± 0.51 |
+| **0.75 Å** | **+1.70 ± 0.46** |
+| 0.9 Å | +0.25 ± 0.36 |
+| 1.25 Å | −0.88 ± 0.48 |
+| 1.98 Å, the kernel's full support | −0.90 ± 0.60 |
+
+The version of this weight that divided by `(K 1)` -- the kernel's own row sum, so a 1.98 Å
+denominator against a 0.75 Å numerator -- is the last row, and is worse than useless. Matching the
+radii is worth 2.6 points.
+
+**Skipping the deconvolution is deliberate.** Putting the convolved field in the numerator instead of
+the score costs 6.8 points (`eta_over_ball`, −6.79 ± 2.20), and reading the field pointwise costs 3.0
+(`field_pointwise`, −3.01 ± 1.08). Fitting `K lambda = -log(1 - p)` with
+a kernel of ~2 Å support leaves `lambda`'s fine structure in the kernel's null space: the total mass
+and the convolved field `eta = K lambda` are pinned down, the value at any one candidate is not, and
+the selection objective reads exactly the part that is not. The model supplies the form -- the
+Poisson link that justifies the log, and the importance weight -- while the deconvolution is the
+step to leave out.
+
+**Tempering and basin aggregation add nothing**, so the weight carries no free parameter beyond the
+radius: tempering the ratio to 0.5 or 1.5 costs 0.3--0.4 points, and averaging the score over a
+molecule's 0.75 Å basins before dividing costs 1.2. The committed run is in
+[`studies/witness_weight_study.json`](studies/witness_weight_study.json).
+
+**The hard indicator is not the lever.** Running CovSelect against the metric's own 0.75 Å indicator
+instead of the fitted kernel scores 72.07 against 72.62, so the soft kernel is the *stronger*
+baseline and the comparison above is not against a weakened one. Selecting with the hard indicator
+costs the density ratio 1.5 points too (`ratio_hard_kernel`, +0.16 ± 0.47), so the sharp radius
+belongs in the weight's denominator, not in the objective.
+
+### How much is left
+
+A perfect field is worth far more than this fix recovers, and the gap is the honest headline:
+
+| | COV-R | vs CovSelect |
+|---|---|---|
+| CovSelect | 72.62 | — |
+| density ratio (this work) | 74.32 | +1.70 ± 0.46 |
+| oracle weight at *basin* resolution | 82.87 | +10.25 ± 1.76 |
+| oracle weight read pointwise | 83.08 | +10.51 ± 1.76 |
+| greedy on the true reference indicator | 83.08 | +10.51 ± 1.76 |
+| pool ceiling (all 10n) | 83.08 | +10.51 |
+
+Greedy on the true reference indicator reaches the *entire* pool ceiling at `B = 2n`, so CovSelect
+leaves about twelve points on the table and this fix recovers 14% of them. The second row from the
+bottom matters most: the oracle weighting at basin resolution keeps essentially all of the gain, so
+a weighting that resolves 0.75 Å basins but not individual conformers would be enough. The target is
+reachable in principle and the estimator is what falls short.
+
+One measurement explains why, and bounds what to try next. The density-ratio weight has a rank
+correlation of about 0.0 with the pointwise oracle but 0.29 with it at basin level. The pointwise
+number is a property of the target rather than a verdict on the estimator: the oracle weight is
+one-hot inside a basin, and which of fifteen near-identical conformers happens to be closest to a
+reference is close to a coin flip that no feature predicts. The basin-level 0.29 is the real
+measure, and the distance from 0.271 to 1.0 is the remaining nine points.
+
 
 The pool, its reference sets and the cached features are external to this repository and are not
 distributed with it. A narrower earlier run, capped at 400 references, is kept in
@@ -410,7 +532,8 @@ wrong on the spread — would be fatal here, since the budget depends on the tai
 ## Status
 
 Complete: the candidate pools, the frozen classifier, the calibrated kernel, the point-estimate field
-and greedy selector, and the evaluation harness behind the table above.
+and greedy selector, the density-ratio witness weight, and the evaluation harness behind the tables
+above.
 
 Implemented here: the generative process, the field CAVI with its ELBO and held-out row masking, the
 GIG count scale, the negative binomial count regression, the two-stage prior calibration, alternating
@@ -420,10 +543,11 @@ Richardson–Lucy limit, moment identities against quadrature at the orders a re
 parameter recovery, and the direction of the pool-size defect.
 
 Fixed since the first draft, all found by measurement rather than by rereading the derivation: the
-latent-count feedback loop, the cancelling GIG moment, and the pool-size-dependent prior strength.
-Together with the probe covariates, that moved the count from 0.000 interval coverage and a −0.93
-rank correlation to 0.832 and +0.56, and the inferred-budget arm from level with the generator to
-4.10 points above it on 84% of the conformers.
+latent-count feedback loop, the cancelling GIG moment, the pool-size-dependent prior strength, and
+the witness weight's missing importance correction. Together with the probe covariates, that moved
+the count from 0.000 interval coverage and a −0.93 rank correlation to 0.832 and +0.56, and the
+selector from 4.89 points *behind* CovSelect to 1.63 ahead of it (t = +4.8), or 9.83 ahead of the
+generator's own 2n on 94 of 95 held-out molecules.
 
 Remaining, in the order they matter:
 
@@ -431,10 +555,10 @@ Remaining, in the order they matter:
   +0.56 and made the inferred-budget arm beat the baseline, but a median relative error of 0.31
   still bounds that arm. The graph descriptors are exhausted; what is untried is a *larger* probe,
   or probe statistics computed after a short relaxation rather than on raw samples.
-- **Why the posterior field loses to coverage greedy.** A selector that ignores the classifier beats
-  one that uses it, at the same budget. Either the score is too weak to help at AUC 0.85, or the
-  field is spending mass where the hard threshold does not reward it; the synthetic signal arm
-  suggests the first, and an arm sweeping classifier quality on the real pool would settle it.
+- **Closing the rest of the witness-weight gap.** The density ratio recovers 14% of the twelve
+  points CovSelect leaves on the table, and the oracle shows the other ten are reachable at basin
+  resolution. The estimator's basin-level rank correlation with the oracle is 0.29; raising it is
+  now the single highest-value piece of work in the repository.
 - **A precision-respecting field.** Every unweighted posterior arm gives up 14 points of COV-P to
   reach its recall; the weighted arm trades the other way. Neither matches the baseline's precision
   while beating its recall, which a redundancy term derived from the posterior might.
