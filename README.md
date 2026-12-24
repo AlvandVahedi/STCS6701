@@ -93,46 +93,31 @@ wrong and what replaces it.
 ## Three things the count block got wrong
 
 The field half of this model worked more or less immediately. The count half did not, and fixing it
-turned up one implementation bug, one numerical one, and one mistake in the model as specified.
-All three were found by measurement rather than by rereading the derivation, and the tests that
-pin them down are the ones worth looking at first.
+turned up one implementation bug, one numerical one, and one mistake in the model as specified --
+all three found by measurement rather than by rereading the derivation.
 
 **1. `n` is a leaf, so an unobserved count marginalises away entirely.** The field prior depends on
-`Lambda = mu eps`, not on `n`, and nothing else is downstream of `n`. So on a test molecule the
-whole Poisson factor integrates to 1, removing the `eps**n` term *and* the `e**(-mu eps)` rate term
-with it: `q(eps) = GIG(r - m0, 2r, ...)`, not `GIG(r + E[n] - m0, 2(r + mu), ...)`. Substituting
-`E_q[n]` for `n` is not a mean-field update of a latent variable, it is the model's own prediction
-re-entered as data, and iterating `E_q[n] = mu E_q[eps]` makes that a feedback loop.
+`Lambda = mu eps`, not on `n`, so on a test molecule the whole Poisson factor integrates to 1:
+`q(eps) = GIG(r - m0, 2r, ...)`, not `GIG(r + E[n] - m0, 2(r + mu), ...)`. Substituting `E_q[n]` for
+`n` is the model's own prediction re-entered as data, and iterating it makes that a feedback loop.
 
 **2. The GIG moments cancelled themselves away.** `E[1/x] = sqrt(a/b) K_{p+1}/K_p - 2p/b` is
-algebraically correct and numerically useless at the order a real pool produces — `p = r + n - m0`
-runs to thousands, where the two terms are huge and nearly equal, so the result is noise and can
-come out negative. The equivalent `E[1/x] = sqrt(a/b) K_{p-1}/K_p` never subtracts. `kve` also
-overflows to `inf` at high order, where `inf - inf` gave a silent nan in `E[log x]`. Both are now
-checked against quadrature at `p = 13012`.
+algebraically correct and numerically useless at the order a real pool produces, where the two terms
+are huge and nearly equal; the equivalent `sqrt(a/b) K_{p-1}/K_p` never subtracts. `kve` also
+overflows at high order, where `inf - inf` gave a silent nan in `E[log x]`. Both are now checked
+against quadrature at `p = 13012`.
 
-**3. The prior strength grows with the pool, which is backwards.** This is the real mistake. With
-`m0 = N a0`, a 10× oversampled pool pulls `Lambda` ten times harder, so `q(eps)` ends up doing
-nothing but repeating `mu`. A bigger pool should inform the field better, not constrain the count
-more tightly — and the direction of the effect is the proof:
+**3. The prior strength grew with the pool, which is backwards.** This is the real mistake. With
+`m0 = N a0` a 10× oversampled pool pulls `Lambda` ten times harder, so `q(eps)` ends up repeating
+`mu`. The direction of the effect is the proof -- 90% interval coverage *falls* from 0.475 at
+N = 120 to 0.417 at N = 480 under the model's own parameterisation, where one absolute `m0 = 2`
+gives 0.858 and 0.933. On the real 10× pool it drove coverage to **0.000** and left the inferred
+count anti-correlated with the truth (Spearman −0.93).
 
-| | N = 120 | N = 480 |
-|---|---|---|
-| 90% interval coverage at `m0 = N a0` | 0.475 | **0.417** |
-| 90% interval coverage at `m0 = 2` | 0.858 | 0.933 |
-
-Coverage *falls* as the pool grows under the model's own parameterisation, and one absolute `m0`
-works at both sizes. On the real 10× pool, where `N` runs from 549 to 3823, `m0 = N a0` drove
-interval coverage to **0.000** and left the inferred count *anti*-correlated with the truth
-(Spearman −0.93).
-
-**What this means for tuning `a0`.** Held-out label likelihood is the right criterion for `a0` and
-it is implemented here, but on its own it cannot fix the count: over the useful range the curve is
-nearly flat — two orders of magnitude in `a0` move it by a few hundredths of a nat — while interval
-coverage swings forty points. While `m0` was tied to `N a0` the two criteria genuinely disagreed, by
-several paired standard errors. Freeing `m0` dissolves the conflict rather than trading it off:
-each knob is then identified by the criterion that can see it, and on simulated cohorts the label
-likelihood's own choice of `a0 = 1` calibrates fine. `calibrate_prior` does both stages, and neither
+Held-out label likelihood is the right criterion for `a0` and is implemented here, but on its own it
+cannot fix the count: over the useful range that curve is nearly flat while interval coverage swings
+forty points. Freeing `m0` dissolves the conflict rather than trading it off, since each knob is
+then identified by the criterion that can see it. `calibrate_prior` does both stages, and neither
 sees the test set.
 
 **Richardson–Lucy is the MAP limit.** At `a0 = 0` with no count level and the arithmetic rather than
@@ -206,28 +191,46 @@ Limitations worth stating: references come from a conformer search rather than e
 reflects a protocol as much as a molecule; coverage is a hard threshold on a continuous distance;
 and candidates are not missing at random.
 
-## Where the point estimate stands
+## Where this stands, on two test sets
 
-GEOM-DRUGS test set, 0.75 Å, every method returning `B = 2n` (mean / median across molecules). This
-is the comparison the posterior has to match while removing the oracle count.
+Both columns are 0.75 Å with every method returning `B = 2n`, mean / median across molecules. The
+left is the published point-estimate pipeline on the standard GEOM-DRUGS test set; the right is this
+repository's run on a considerably harder one, and the two belong side by side because the
+difficulty difference is what makes the right-hand numbers readable.
 
-| Method (budget 2n) | Recall ↑ | Precision ↑ |
-|---|---|---|
-| Best raw generator (DMT-L) | 85.96 / 92.22 | 67.63 / 71.25 |
-| Uniform random, same pool | 80.17 / 85.28 | 66.20 / 71.01 |
-| k-medoids, same pool | 86.56 / 93.00 | 66.76 / 71.43 |
-| Point-estimate selector, coverage | **91.33 / 98.36** | 55.52 / 50.00 |
-| Point-estimate selector, balanced | 88.79 / 96.00 | **70.96 / 75.00** |
-| Pool ceiling (all candidates) | 97.25 / 100.0 | — |
+| Method (budget 2n) | GEOM-DRUGS test — Recall ↑ | Precision ↑ | | rot ≥ 10 shard 59 — Recall ↑ | Precision ↑ |
+|---|---|---|---|---|---|
+| Best raw generator (DMT-L) | 85.96 / 92.22 | 67.63 / 71.25 | | **67.51 / 72.19** | 40.69 / 37.76 |
+| Uniform random, same pool | 80.17 / 85.28 | 66.20 / 71.01 | | 68.27 / 72.37 | 40.74 / 38.46 |
+| k-medoids, same pool | 86.56 / 93.00 | 66.76 / 71.43 | | 72.81 / 76.79 | 41.04 / 38.65 |
+| Coverage selector (CovSelect) | **91.33 / 98.36** | 55.52 / 50.00 | | 75.71 / 82.10 | 31.73 / 29.52 |
+| Balanced / precision-weighted | 88.79 / 96.00 | **70.96 / 75.00** | | 45.61 / 48.33 | **59.86 / 66.02** |
+| **Density ratio (this work)** | — | — | | **77.34 / 83.27** | 31.63 / 29.02 |
+| Pool ceiling (all candidates) | 97.25 / 100.0 | — | | 87.75 / 94.21 | 40.79 / 38.16 |
 
-The returned *count* is matched across methods, but the selectors draw a much larger candidate pool
-first, so this is not an equal-compute comparison.
+**The same generator loses 18.45 points of recall crossing from one column to the other**, 85.96 to
+67.51, which is the cleanest statement of the difficulty difference because nothing about the method
+or the metric changed. The *ceiling* moves too: selecting perfectly from the whole 10n pool caps at
+87.75 here against 97.25 on GEOM-DRUGS test, so even an oracle selector could not reach on this set
+what an ordinary one reaches there.
+
+Why it is harder: every molecule carries at least 10 rotatable bonds (10 to 17, median 10) and 10 to
+18 torsions, 18 to 61 heavy atoms, and 56 to 893 reference conformers with a median of 292 -- an
+ensemble several times the size of a typical benchmark entry, over a conformational space that grows
+exponentially in exactly the degree of freedom the set is filtered on. The GEOM-DRUGS test set
+applies no flexibility filter at all.
+
+Three caveats so the table is not over-read. The columns are different molecule sets rather than a
+controlled ablation, and the left is the published point-estimate pipeline while the right is this
+repository's run, so the left has no density-ratio row -- the comparison is between *difficulty
+regimes*, which the generator and ceiling rows establish on their own. And within either column the
+returned *count* is matched across methods but the selectors draw a much larger candidate pool
+first, so no row is an equal-compute comparison against the raw generator.
 
 ## On a real 10x DMT-L pool
 
-The table above is the published point-estimate pipeline on GEOM-DRUGS test. The question this
-repository is actually for is narrower and harder: on one held-out shard of a fresh pool, does
-*choosing* `2n` out of `10n` beat the generator *returning* its own `2n`?
+The question this repository is for is narrower and harder than the published table: on one held-out
+shard of a fresh pool, does *choosing* `2n` out of `10n` beat the generator *returning* its own `2n`?
 
 `experiments/dmtl_shard_eval.py` answers it on shard 59 of a DMT-L pool over GEOM-DRUGS training
 molecules with at least 10 rotatable bonds -- 95 molecules with 56 to 893 reference conformers,
@@ -351,15 +354,15 @@ constant and the selector reduces to CovSelect, which is the right limit.
 
 **On the held-out shard, paired per molecule against CovSelect** (95 molecules, `B = 2n`, 0.75 Å):
 
-| arm | COV-R | vs CovSelect | *t* | wins |
-|---|---|---|---|---|
-| DMT-L's own 2n | 67.51 / 72.19 | −8.20 ± 0.61 | −13.4 | 1/95 |
-| k-medoids | 72.81 / 76.79 | −2.90 ± 0.51 | −5.8 | 16/95 |
-| posterior, field read pointwise | 70.82 / 78.40 | −4.89 ± 0.77 | −6.3 | 20/95 |
-| CovSelect | 75.71 / 82.10 | — | — | — |
-| **density ratio, B = 2n** | **77.34 / 83.27** | **+1.63 ± 0.34** | **+4.8** | **64/95** |
-| **density ratio, inferred budget** | **77.40 / 83.94** | **+1.69 ± 0.73** | +2.3 | 47/95 |
-| pool ceiling (all 10n) | 87.75 / 94.21 | +12.04 | — | — |
+| arm | COV-R ↑ | vs CovSelect | *t* | wins | COV-P ↑ | AMR-P ↓ |
+|---|---|---|---|---|---|---|
+| DMT-L's own 2n | 67.51 / 72.19 | −8.20 ± 0.61 | −13.4 | 1/95 | 40.69 / 37.76 | 0.997 / 0.900 |
+| k-medoids | 72.81 / 76.79 | −2.90 ± 0.51 | −5.8 | 16/95 | 41.04 / 38.65 | 0.992 / 0.913 |
+| posterior, field read pointwise | 70.82 / 78.40 | −4.89 ± 0.77 | −6.3 | 20/95 | 25.87 / 22.93 | 1.195 / 1.151 |
+| CovSelect | 75.71 / 82.10 | — | — | — | 31.73 / 29.52 | 1.098 / 1.010 |
+| **density ratio, B = 2n** | **77.34 / 83.27** | **+1.63 ± 0.34** | **+4.8** | **64/95** | 31.63 / 29.02 | **1.050 / 0.957** |
+| **density ratio, inferred budget** | **77.40 / 83.94** | **+1.69 ± 0.73** | +2.3 | 47/95 | 32.33 / 29.78 | 1.047 / 0.949 |
+| pool ceiling (all 10n) | 87.75 / 94.21 | +12.04 | — | — | 40.79 / 38.16 | 0.994 / 0.893 |
 
 The weight was tuned on training-shard molecules alone, with the kernel and classifier fitted on the
 molecules it was *not* scored on; the tuning estimate was +1.70 ± 0.46 and the held-out shard gave
@@ -367,8 +370,11 @@ molecules it was *not* scored on; the tuning estimate was +1.70 ± 0.46 and the 
 0.65 on 94 of 95 molecules. The inferred-budget row beats CovSelect while returning 84% as many
 conformers, and CovSelect needs the oracle `n` to be given to it.
 
-Precision is unchanged (COV-P −0.001 ± 0.004) and AMR-P improves (−0.048 ± 0.007), so the recall is
-not bought from the other metrics.
+**The recall is not bought from precision.** Paired against CovSelect, COV-P is flat at −0.001 ±
+0.004 and AMR-P improves by −0.048 ± 0.007 -- so at equal budget the density ratio dominates
+CovSelect on three of the four metrics and ties on the fourth. Both selectors do give up precision
+against the generator's own 2n (31.6 against 40.7), which is what optimising coverage at a fixed
+budget costs; the precision-weighted arm in the previous section is the other end of that dial.
 
 ### What the ablations say
 
@@ -430,108 +436,36 @@ bottom matters most: the oracle weighting at basin resolution keeps essentially 
 a weighting that resolves 0.75 Å basins but not individual conformers would be enough. The target is
 reachable in principle and the estimator is what falls short.
 
-The density-ratio weight has a rank correlation of 0.008 with the pointwise oracle and 0.271 with it
-at basin level. The pointwise number is a property of the target rather than a verdict on the
-estimator: the oracle weight is one-hot inside a basin, and which of fifteen near-identical
-conformers happens to be closest to a reference is close to a coin flip that no feature predicts.
-
-It is tempting to read the basin-level 0.271 as the gap to close, and that reading is wrong -- the
-next section is what rules it out.
-
-### Regressing the basin count directly, and why it does not help
-
-If basin resolution suffices and the training shards record every basin's true reference count, the
-obvious move is to stop inferring that count through a per-candidate score and regress it:
-`experiments/basin_regressor.py` fits 171,492 basins over 173 molecules on sixteen basin features
-(size, score summaries, energy, isolation, local pool mass at four radii) and weights each candidate
-by predicted count over basin size. It does not work, and the null model is why:
-
-| arm | COV-R | vs CovSelect | basin Spearman with the true count |
-|---|---|---|---|
-| CovSelect | 72.62 | — | — |
-| **density ratio** | **74.32** | **+1.70 ± 0.46** | 0.271 |
-| regressed, 16 features | 73.49 | +0.87 ± 0.39 | 0.276 |
-| size alone (the null model) | 73.53 | +0.91 ± 0.39 | **0.315** |
-| oracle at basin resolution | 82.87 | +10.25 ± 1.76 | 1.0 |
-
-Two things follow, and the second corrects this file's own earlier framing.
-
-**Direct supervision buys nothing.** Sixteen features do not beat predicting the count from basin
-size alone, which carries no reference information whatever. What the regressor learns beyond
-"bigger basins hold more references" does not survive contact with a held-out molecule.
-
-**Basin rank correlation is not a sufficient statistic for recall, so the distance from 0.271 to 1.0
-is not the gap.** The size-only null has the *highest* basin correlation of the three, 0.315, and
-delivers barely half the density ratio's gain, which settles it: ranking basins correctly is not the
-same as weighting them correctly. Spearman ignores magnitudes and the greedy is sensitive to them,
-particularly among the basins at the margin of selection. Any further attempt here needs a target
-that tracks the objective rather than the ranking.
-
-What the comparison does establish is where the +1.70 comes from. Weighting by basin geometry alone
-is worth +0.91 of it and the classifier's reference signal adds the remaining +0.79, so about half
-the gain is pure de-duplication of an oversampled pool and half is knowing where the references are.
-
-### What is actually left: basin occupancy, not basin counts
-
-Asking the same script for a binary oracle settles what the remaining nine points consist of:
+`experiments/basin_regressor.py` narrows what that target is. A *binary* oracle knowing only whether
+a basin holds any reference at all scores +10.31 ± 1.74, matching the oracle that knows the true
+counts -- so **counts are irrelevant to this objective**, and the whole gap is one binary question
+over 0.75 Å basins, 88.7% of which hold nothing. Four attempts to answer it, all against CovSelect's
+72.62 on training-shard molecules:
 
 | arm | COV-R | vs CovSelect |
 |---|---|---|
-| CovSelect | 72.62 | — |
-| density ratio | 74.32 | +1.70 ± 0.46 |
-| P(basin occupied) / basin size | 74.02 | +1.40 ± 0.71 |
+| **density ratio (this work)** | **74.32** | **+1.70 ± 0.46** |
+| basin counts regressed, 16 basin features | 73.49 | +0.87 ± 0.39 |
+| basin size alone, the null model | 73.53 | +0.91 ± 0.39 |
+| P(basin occupied) / basin size, AUC 0.798 | 74.02 | +1.40 ± 0.71 |
 | that, times the density ratio | 71.83 | −0.79 ± 0.78 |
-| **oracle, occupancy only — 1 if the basin holds any reference, else 0** | **82.93** | **+10.31 ± 1.74** |
-| oracle, the true counts | 82.87 | +10.25 ± 1.76 |
+| the ratio kept only on the top 10% of basins | 59.77 | −12.85 ± 2.26 |
 
-**The binary oracle matches the counting one**, +10.31 against +10.25, so reference counts are
-irrelevant to this objective and the whole of the remaining gain is knowing *which* basins hold a
-reference at all. That is a sharper statement than anything above it: the open problem is one binary
-classification, over 0.75 Å basins, with no count or ranking target involved.
+Two things follow. **Direct supervision buys nothing**: sixteen basin features do not beat
+predicting the count from basin size alone, which carries no reference information at all.
+**Sparsity does not transfer from the oracle**: recall falls monotonically as the weight is
+sparsified, and at the oracle's own sparsity it lands thirteen points *below* CovSelect. The oracle
+can afford to be sparse because it is never wrong, and the asymmetry is structural -- the greedy
+still covers a basin whose weight is merely too low, because some other selected point lands inside
+it, but a basin weighted exactly zero is never covered at all. With a fallible occupancy signal the
+weight must stay smooth, which is much of why a parameter-free density ratio is hard to improve on.
 
-It is also a hard one, which is why having it stated is worth more than the arm that attempts it.
-**88.7% of basins hold no reference**, and a gradient-boosted classifier on the sixteen basin
-features reaches AUC 0.798 — respectable, but at that base rate most of the basins it ranks highest
-are still empty, so the weight it produces (+1.40 ± 0.71) is no better than the parameter-free
-density ratio. Multiplying the two is worse than either (−0.79), the two signals being largely the
-same one. Closing the gap needs an occupancy classifier far beyond AUC 0.8, not a better way to use
-this one.
-
-### Sparsity does not transfer from the oracle
-
-The oracle's weight is exactly zero on the 88.7% of basins that hold nothing, while every estimator
-above is smooth and spends budget on all of them. Sparsifying the density ratio -- keeping it only
-where predicted occupancy ranks in the top decile, quintile and so on -- tests whether that is the
-difference, and it is emphatically not:
-
-| arm | COV-R | vs CovSelect |
-|---|---|---|
-| **density ratio, smooth** | **74.32** | **+1.70 ± 0.46** |
-| kept on the top 50% of basins | 73.20 | +0.58 ± 0.77 |
-| top 30% | 70.82 | −1.80 ± 0.89 |
-| top 20% | 66.48 | −6.14 ± 1.59 |
-| top 10%, the oracle's own sparsity | 59.77 | **−12.85 ± 2.26** |
-| blend with occupancy, 25 / 50 / 75% ratio | 74.10 / 74.07 / 73.96 | +1.48 / +1.45 / +1.34 |
-
-Recall falls monotonically as the weight gets sparser, and at the oracle's sparsity it is nearly
-thirteen points *below CovSelect* -- worse than anything else in this file. The oracle can afford to
-be sparse because it is never wrong. At AUC 0.798 false negatives dominate, and the asymmetry is
-structural rather than statistical: the greedy still covers a basin whose weight is merely too low,
-because some other selected point lands inside it, but a basin weighted exactly zero is never
-covered at all. **With an imperfect occupancy signal the weight must stay smooth**, which is a large
-part of why a parameter-free density ratio is hard to improve on.
-
-Blending the two signals does not help either, and the blend is monotone in the direction of more
-density ratio, so occupancy is a strictly weaker version of the same signal rather than a
-complementary one -- consistent with their product being worse than either alone.
-
-The committed run is in [`studies/basin_regressor_study.json`](studies/basin_regressor_study.json).
-
-
-The pool, its reference sets and the cached features are external to this repository and are not
-distributed with it. A narrower earlier run, capped at 400 references, is kept in
-[`studies/dmtl_shard59_eval.json`](studies/dmtl_shard59_eval.json) for comparison; the run above is
-[`studies/dmtl_shard59_eval_wide.json`](studies/dmtl_shard59_eval_wide.json).
+This also corrects a framing stated above it: basin rank correlation is *not* a sufficient statistic
+for recall. The size-only null has the highest basin Spearman of the three (0.315, against the
+density ratio's 0.271) and delivers barely half the gain, so the distance from 0.271 to 1.0 was
+never the gap. What the comparison does establish is where the +1.70 comes from: basin geometry
+alone is worth +0.91 and the classifier's reference signal adds +0.79. The committed run is in
+[`studies/basin_regressor_study.json`](studies/basin_regressor_study.json).
 
 ## Install and run
 
@@ -628,40 +562,34 @@ above.
 
 Implemented here: the generative process, the field CAVI with its ELBO and held-out row masking, the
 GIG count scale, the negative binomial count regression, the two-stage prior calibration, alternating
-joint inference, the posterior-budget and risk-sensitive decision rules, the four-arm synthetic
-study, and the real-pool experiment — with 100 tests covering the conjugate updates, the
-Richardson–Lucy limit, moment identities against quadrature at the orders a real pool reaches,
-parameter recovery, and the direction of the pool-size defect.
+joint inference, the posterior-budget and risk-sensitive decision rules, the synthetic study and the
+real-pool experiment — with 100 tests covering the conjugate updates, the Richardson–Lucy limit,
+moment identities against quadrature at the orders a real pool reaches, parameter recovery, and the
+direction of the pool-size defect.
 
-Fixed since the first draft, all found by measurement rather than by rereading the derivation: the
-latent-count feedback loop, the cancelling GIG moment, the pool-size-dependent prior strength, and
-the witness weight's missing importance correction. Together with the probe covariates, that moved
-the count from 0.000 interval coverage and a −0.93 rank correlation to 0.832 and +0.56, and the
-selector from 4.89 points *behind* CovSelect to 1.63 ahead of it (t = +4.8), or 9.83 ahead of the
-generator's own 2n on 94 of 95 held-out molecules.
+Four defects were fixed since the first draft, all found by measurement rather than by rereading the
+derivation: the latent-count feedback loop, the cancelling GIG moment, the pool-size-dependent prior
+strength, and the witness weight's missing importance correction. Together with the probe covariates
+they moved the count from 0.000 interval coverage and a −0.93 rank correlation to 0.832 and +0.56,
+and the selector from 4.89 points *behind* CovSelect to 1.63 ahead of it (t = +4.8).
 
 Remaining, in the order they matter:
 
-- **Better count covariates still.** Probe diversity lifted the rank correlation from +0.33 to
-  +0.56 and made the inferred-budget arm beat the baseline, but a median relative error of 0.31
-  still bounds that arm. The graph descriptors are exhausted; what is untried is a *larger* probe,
-  or probe statistics computed after a short relaxation rather than on raw samples.
-- **Closing the rest of the witness-weight gap.** The density ratio recovers 14% of the twelve
-  points CovSelect leaves on the table, and the oracle shows the other ten are reachable at basin
-  resolution, and a binary occupancy oracle reaches that ceiling on its own, so the open problem is
-  exactly one thing: decide which 0.75 Å basins hold a reference. Counts are irrelevant, basin rank
-  correlation is the wrong target, and regressing the count does not beat predicting it from basin
-  size. What it needs is an occupancy classifier well past the AUC 0.798 reached here, against an
-  88.7% empty base rate -- and until it has one the weight must stay smooth, since imposing the
-  oracle's sparsity on a fallible classifier costs thirteen points.
-- **A precision-respecting field.** Every unweighted posterior arm gives up 14 points of COV-P to
-  reach its recall; the weighted arm trades the other way. Neither matches the baseline's precision
-  while beating its recall, which a redundancy term derived from the posterior might.
-- SVI over the full training set for `beta, r`, which is still per-molecule gradient ascent.
-- The posterior predictive check, with the number of distinct reference states a returned ensemble
-  covers as the discrepancy statistic — the one test that would catch a model right on average and
-  wrong on the spread, which is the failure mode the budget is most exposed to.
-- Deriving the redundancy correction from the posterior rather than calibrating it by hand.
+- **Deciding which 0.75 Å basins hold a reference.** The one open problem on the selection side, and
+  the four closed routes above say what it is not: counts are irrelevant, basin rank correlation is
+  the wrong target, direct regression does not beat basin size, and the weight must stay smooth. It
+  needs an occupancy classifier well past AUC 0.798 against an 88.7% empty base rate.
+- **Better count covariates.** Probe diversity lifted the rank correlation to +0.56 and made the
+  inferred-budget arm beat the baseline, but a median relative error of 0.31 still bounds it. The
+  graph descriptors are exhausted; untried is a larger probe, or probe statistics taken after a
+  short relaxation.
+- **A precision-respecting field.** Every unweighted posterior arm gives up precision to reach its
+  recall and the weighted arm trades the other way, which a posterior-derived redundancy term might
+  fix. The density ratio already ties CovSelect on COV-P, so the gap is against the generator, not
+  against the other selector.
+- SVI over the full training set for `beta, r`, which is still per-molecule gradient ascent; and the
+  posterior predictive check, with the number of distinct reference states a returned ensemble
+  covers as the discrepancy statistic.
 
 ## Provenance
 
