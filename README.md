@@ -89,8 +89,10 @@ a boundary on where it helps rather than a refutation — but it is the honest r
 Two caveats on the standard-set column: the pool is 4×, not the 16–24× a published pipeline selects
 from, so no row there is comparable to a published number; and the cached pool carries no energies or
 forces, so its classifier is fitted on geometry alone (grouped 5-fold AUC 0.818, against 0.831 with
-energy features). `dmtl_shard_eval.py --geometry-only` refits the hard-set classifier the same way to
-test whether that omission matters.
+energy features). Neither explains the tie: `dmtl_shard_eval.py --geometry-only` refits the hard-set
+classifier the same way and the density ratio still beats CovSelect there, **+1.41 ± 0.47** (t = +3.0,
+41 of 65 molecules, `studies/dmtl_shard59_geometry_only.json`), so dropping energies and forces does
+not cost the method its win and headroom is left as the explanation.
 
 ## The witness weight is a density ratio
 
