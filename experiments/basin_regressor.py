@@ -180,8 +180,17 @@ def main() -> None:
         f', {1 - ys_occ.mean():.3f} of scored basins empty')
     say('  scoring')
 
-    arms = ['covselect', 'density_ratio', 'regressed', 'size_only', 'occupancy',
-            'occupancy_x_ratio', 'oracle_binary', 'oracle_basin']
+    # The oracle's weight is exactly zero on the 88.7% of basins that hold nothing, while every
+    # estimator above is smooth and spends budget on all of them. Sparsifying is a different
+    # operating point, not a better fit: zeroing an occupied basin loses its references outright,
+    # so at AUC 0.8 the question is whether killing empty basins outweighs the false negatives.
+    QUANT = (0.5, 0.7, 0.8, 0.9)
+    BLEND = (0.25, 0.5, 0.75)
+    arms = (['covselect', 'density_ratio', 'regressed', 'size_only', 'occupancy',
+             'occupancy_x_ratio']
+            + [f'ratio_top{int(q * 100)}' for q in QUANT]
+            + [f'blend{int(b * 100)}' for b in BLEND]
+            + ['oracle_binary', 'oracle_basin'])
     cov = {k: [] for k in arms}
     corr = {k: [] for k in ('density_ratio', 'regressed', 'size_only', 'occupancy')}
     for X, ytrue, mm in zip(Xs, ys, ms):
@@ -216,6 +225,13 @@ def main() -> None:
         cov['occupancy'].append(run((pocc / size)[lab]))
         dr_np = density_ratio_weight(p, P).cpu().numpy()
         cov['occupancy_x_ratio'].append(run(dr_np * pocc[lab]))
+        for q in QUANT:  # keep the ratio only where occupancy ranks in the top 1-q of basins
+            keep = (pocc >= np.quantile(pocc, q)).astype(float)
+            cov[f'ratio_top{int(q * 100)}'].append(run(dr_np * keep[lab]))
+        rn = dr_np / max(dr_np.mean(), 1e-9)
+        on = (pocc / size)[lab]; on = on / max(on.mean(), 1e-9)
+        for b in BLEND:  # the two may carry partly independent error despite the product failing
+            cov[f'blend{int(b * 100)}'].append(run(b * rn + (1 - b) * on))
         # basin-level agreement with the truth, the quantity the whole exercise is about
         dr = density_ratio_weight(p, P)
         drb = torch.zeros(nb, device=dev).index_add_(0, labt, dr).cpu().numpy()

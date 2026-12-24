@@ -180,7 +180,7 @@ scripts/                     end-to-end drivers for the point-estimate results
 experiments/
   dmtl_shard_eval.py         the real-pool experiment: 2n from 10n against the generator's own 2n
   witness_weight_study.py    why the field lost to CovSelect: ceilings, the radius sweep, ablations
-  basin_regressor.py         basin counts and basin occupancy: what is left and why it is hard
+  basin_regressor.py         basin counts, occupancy and sparsity: what is left and why it is hard
   tune_posterior.py          the weighting sweep, scored on held-out training molecules
 studies/                     committed runs of both
 ```
@@ -497,6 +497,34 @@ density ratio. Multiplying the two is worse than either (−0.79), the two signa
 same one. Closing the gap needs an occupancy classifier far beyond AUC 0.8, not a better way to use
 this one.
 
+### Sparsity does not transfer from the oracle
+
+The oracle's weight is exactly zero on the 88.7% of basins that hold nothing, while every estimator
+above is smooth and spends budget on all of them. Sparsifying the density ratio -- keeping it only
+where predicted occupancy ranks in the top decile, quintile and so on -- tests whether that is the
+difference, and it is emphatically not:
+
+| arm | COV-R | vs CovSelect |
+|---|---|---|
+| **density ratio, smooth** | **74.32** | **+1.70 ± 0.46** |
+| kept on the top 50% of basins | 73.20 | +0.58 ± 0.77 |
+| top 30% | 70.82 | −1.80 ± 0.89 |
+| top 20% | 66.48 | −6.14 ± 1.59 |
+| top 10%, the oracle's own sparsity | 59.77 | **−12.85 ± 2.26** |
+| blend with occupancy, 25 / 50 / 75% ratio | 74.10 / 74.07 / 73.96 | +1.48 / +1.45 / +1.34 |
+
+Recall falls monotonically as the weight gets sparser, and at the oracle's sparsity it is nearly
+thirteen points *below CovSelect* -- worse than anything else in this file. The oracle can afford to
+be sparse because it is never wrong. At AUC 0.798 false negatives dominate, and the asymmetry is
+structural rather than statistical: the greedy still covers a basin whose weight is merely too low,
+because some other selected point lands inside it, but a basin weighted exactly zero is never
+covered at all. **With an imperfect occupancy signal the weight must stay smooth**, which is a large
+part of why a parameter-free density ratio is hard to improve on.
+
+Blending the two signals does not help either, and the blend is monotone in the direction of more
+density ratio, so occupancy is a strictly weaker version of the same signal rather than a
+complementary one -- consistent with their product being worse than either alone.
+
 The committed run is in [`studies/basin_regressor_study.json`](studies/basin_regressor_study.json).
 
 
@@ -624,7 +652,8 @@ Remaining, in the order they matter:
   exactly one thing: decide which 0.75 Å basins hold a reference. Counts are irrelevant, basin rank
   correlation is the wrong target, and regressing the count does not beat predicting it from basin
   size. What it needs is an occupancy classifier well past the AUC 0.798 reached here, against an
-  88.7% empty base rate.
+  88.7% empty base rate -- and until it has one the weight must stay smooth, since imposing the
+  oracle's sparsity on a fallible classifier costs thirteen points.
 - **A precision-respecting field.** Every unweighted posterior arm gives up 14 points of COV-P to
   reach its recall; the weighted arm trades the other way. Neither matches the baseline's precision
   while beating its recall, which a redundancy term derived from the posterior might.
