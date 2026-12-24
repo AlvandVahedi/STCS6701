@@ -180,7 +180,7 @@ scripts/                     end-to-end drivers for the point-estimate results
 experiments/
   dmtl_shard_eval.py         the real-pool experiment: 2n from 10n against the generator's own 2n
   witness_weight_study.py    why the field lost to CovSelect: ceilings, the radius sweep, ablations
-  basin_regressor.py         regressing basin reference counts directly: a negative result
+  basin_regressor.py         basin counts and basin occupancy: what is left and why it is hard
   tune_posterior.py          the weighting sweep, scored on held-out training molecules
 studies/                     committed runs of both
 ```
@@ -470,8 +470,34 @@ that tracks the objective rather than the ranking.
 What the comparison does establish is where the +1.70 comes from. Weighting by basin geometry alone
 is worth +0.91 of it and the classifier's reference signal adds the remaining +0.79, so about half
 the gain is pure de-duplication of an oversampled pool and half is knowing where the references are.
-The committed run is in
-[`studies/basin_regressor_study.json`](studies/basin_regressor_study.json).
+
+### What is actually left: basin occupancy, not basin counts
+
+Asking the same script for a binary oracle settles what the remaining nine points consist of:
+
+| arm | COV-R | vs CovSelect |
+|---|---|---|
+| CovSelect | 72.62 | — |
+| density ratio | 74.32 | +1.70 ± 0.46 |
+| P(basin occupied) / basin size | 74.02 | +1.40 ± 0.71 |
+| that, times the density ratio | 71.83 | −0.79 ± 0.78 |
+| **oracle, occupancy only — 1 if the basin holds any reference, else 0** | **82.93** | **+10.31 ± 1.74** |
+| oracle, the true counts | 82.87 | +10.25 ± 1.76 |
+
+**The binary oracle matches the counting one**, +10.31 against +10.25, so reference counts are
+irrelevant to this objective and the whole of the remaining gain is knowing *which* basins hold a
+reference at all. That is a sharper statement than anything above it: the open problem is one binary
+classification, over 0.75 Å basins, with no count or ranking target involved.
+
+It is also a hard one, which is why having it stated is worth more than the arm that attempts it.
+**88.7% of basins hold no reference**, and a gradient-boosted classifier on the sixteen basin
+features reaches AUC 0.798 — respectable, but at that base rate most of the basins it ranks highest
+are still empty, so the weight it produces (+1.40 ± 0.71) is no better than the parameter-free
+density ratio. Multiplying the two is worse than either (−0.79), the two signals being largely the
+same one. Closing the gap needs an occupancy classifier far beyond AUC 0.8, not a better way to use
+this one.
+
+The committed run is in [`studies/basin_regressor_study.json`](studies/basin_regressor_study.json).
 
 
 The pool, its reference sets and the cached features are external to this repository and are not
@@ -594,10 +620,11 @@ Remaining, in the order they matter:
   or probe statistics computed after a short relaxation rather than on raw samples.
 - **Closing the rest of the witness-weight gap.** The density ratio recovers 14% of the twelve
   points CovSelect leaves on the table, and the oracle shows the other ten are reachable at basin
-  resolution. Two routes are closed by measurement rather than open: regressing the basin count
-  directly does not beat predicting it from basin size, and basin rank correlation is not the
-  quantity to optimise. Untried is a target that tracks the greedy's own objective -- the marginal
-  value of covering a basin -- rather than the count or its ranking.
+  resolution, and a binary occupancy oracle reaches that ceiling on its own, so the open problem is
+  exactly one thing: decide which 0.75 Å basins hold a reference. Counts are irrelevant, basin rank
+  correlation is the wrong target, and regressing the count does not beat predicting it from basin
+  size. What it needs is an occupancy classifier well past the AUC 0.798 reached here, against an
+  88.7% empty base rate.
 - **A precision-respecting field.** Every unweighted posterior arm gives up 14 points of COV-P to
   reach its recall; the weighted arm trades the other way. Neither matches the baseline's precision
   while beating its recall, which a redundancy term derived from the posterior might.

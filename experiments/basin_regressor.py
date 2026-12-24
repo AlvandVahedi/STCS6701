@@ -166,11 +166,24 @@ def main() -> None:
     null = HistGradientBoostingRegressor(max_iter=300, learning_rate=.06, random_state=a.seed)
     isize = BASIN_FEATURES.index('size')
     null.fit(np.vstack(Xf)[:, [isize]], np.log1p(np.concatenate(yf)))
-    say('  basin regressor fitted; scoring')
+    # Most basins hold no reference at all, and the oracle's weight is zero on every one of them.
+    # Zeroing them may be most of what the oracle knows, and that is a classification question
+    # rather than a count one -- a regressor's continuous prediction never reaches zero, so it
+    # cannot express it however well it ranks.
+    occ = HistGradientBoostingClassifier(max_iter=300, learning_rate=.06, random_state=a.seed)
+    yocc = (np.concatenate(yf) >= 1).astype(int)
+    occ.fit(np.vstack(Xf), yocc)
+    say(f'  {1 - yocc.mean():.3f} of training basins hold no reference')
+    from sklearn.metrics import roc_auc_score
+    ys_occ = (np.concatenate(ys) >= 1).astype(int)
+    say(f'  basin occupancy AUC {roc_auc_score(ys_occ, occ.predict_proba(np.vstack(Xs))[:, 1]):.3f}'
+        f', {1 - ys_occ.mean():.3f} of scored basins empty')
+    say('  scoring')
 
-    arms = ['covselect', 'density_ratio', 'regressed', 'size_only', 'oracle_basin']
+    arms = ['covselect', 'density_ratio', 'regressed', 'size_only', 'occupancy',
+            'occupancy_x_ratio', 'oracle_binary', 'oracle_basin']
     cov = {k: [] for k in arms}
-    corr = {k: [] for k in ('density_ratio', 'regressed', 'size_only')}
+    corr = {k: [] for k in ('density_ratio', 'regressed', 'size_only', 'occupancy')}
     for X, ytrue, mm in zip(Xs, ys, ms):
         m, lab, nb = mm['m'], mm['lab'], mm['nb']
         N, n = m['n_pool'], m['n_ref']
@@ -197,12 +210,19 @@ def main() -> None:
         cov['regressed'].append(run(w_reg))
         cov['size_only'].append(run(w_null))
         cov['oracle_basin'].append(run(w_oracle))
+        # is knowing *whether* a basin is occupied enough, without knowing how many?
+        cov['oracle_binary'].append(run(((ytrue >= 1).astype(float) / size)[lab]))
+        pocc = occ.predict_proba(X)[:, 1]
+        cov['occupancy'].append(run((pocc / size)[lab]))
+        dr_np = density_ratio_weight(p, P).cpu().numpy()
+        cov['occupancy_x_ratio'].append(run(dr_np * pocc[lab]))
         # basin-level agreement with the truth, the quantity the whole exercise is about
         dr = density_ratio_weight(p, P)
         drb = torch.zeros(nb, device=dev).index_add_(0, labt, dr).cpu().numpy()
         corr['density_ratio'].append(spearman(drb, ytrue))
         corr['regressed'].append(spearman(pred, ytrue))
         corr['size_only'].append(spearman(pnull, ytrue))
+        corr['occupancy'].append(spearman(pocc, ytrue))
         del K, P, p, labt
         torch.cuda.empty_cache()
 
